@@ -130,18 +130,30 @@ func (c *Config) Save(filePath string) error {
 		return err
 	}
 
-	f, err := os.Create(filePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
 	buf, err := Marshal(c)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(buf)
-	return err
+	return writePrivateFile(filePath, buf)
+}
+
+// writePrivateFile writes data to filePath and makes the file readable and
+// writable by its owner only, since it holds a private key. An existing file
+// gets its permissions tightened.
+func writePrivateFile(filePath string, data []byte) error {
+	f, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if err = f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // String returns a pretty-printed json config.

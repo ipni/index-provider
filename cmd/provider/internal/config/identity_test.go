@@ -20,6 +20,7 @@ func TestDecodeOrCreate(t *testing.T) {
 	peerIDBefore, pkBefore, err := identity.DecodeOrCreate(io.Discard)
 	require.NoError(t, err)
 
+	requireOwnerOnly(t, privKeyPath)
 	stat, err := os.Stat(privKeyPath)
 	require.NoError(t, err)
 	modTimeBefore := stat.ModTime()

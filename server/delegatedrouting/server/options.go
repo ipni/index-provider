@@ -1,6 +1,10 @@
 package server
 
-import "time"
+import (
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+)
 
 type (
 	// Option captures a configurable parameter in admin HTTP server.
@@ -11,6 +15,7 @@ type (
 		readTimeout      time.Duration
 		writeTimeout     time.Duration
 		adFlushFrequency time.Duration
+		acceptedProvider peer.ID
 	}
 )
 
@@ -59,6 +64,16 @@ func WithWriteTimeout(t time.Duration) Option {
 func WithAdFlushFrequency(t time.Duration) Option {
 	return func(o *options) error {
 		o.adFlushFrequency = t
+		return nil
+	}
+}
+
+// WithAcceptedProvider makes the server accept provide requests only for id,
+// the provider whose key the engine signs with. See
+// delegatedrouting.WithAcceptedProvider.
+func WithAcceptedProvider(id peer.ID) Option {
+	return func(o *options) error {
+		o.acceptedProvider = id
 		return nil
 	}
 }

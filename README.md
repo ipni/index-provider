@@ -131,10 +131,56 @@ To configure `index-provider` to expose the delegated routing server, use the fo
 ```
 "DelegatedRouting": {
   "ListenMultiaddr": "/ip4/0.0.0.0/tcp/50617",
-  "ProviderID": "PEER ID OF YOUR IPFS NODE",
-  "Addrs": [] // List of multiaddresses that you'd like to be advertised to IPNI. Announce addrs are going to be advertised if not specified.
+  "ProviderKey": "PRIVATE KEY OF YOUR IPFS NODE", // The Identity.PrivKey value from the Kubo configuration.
+  "ProviderID": "PEER ID OF YOUR IPFS NODE", // Optional: the peer ID of ProviderKey.
+  "Addrs": [] // The multiaddresses advertised to IPNI when ProviderID is set. Without ProviderID, the addresses in the node's provide requests are advertised.
 }
 ```
+
+Advertisements for the IPFS node are signed by the node's own key, so `index-provider` needs `ProviderKey`,
+unless it runs with the node's identity as its own `Identity`. Keep the configuration file as private as the Kubo
+configuration. `index-provider` does not start if `ProviderID` names a peer whose key it doesn't have. With
+`ProviderID` empty, it learns the node's peer ID from the provide requests, and rejects those of a node whose key
+it doesn't have, with an error in its log.
+
+There are two ways to set up the identities:
+
+- **The same identity for both (recommended for new setups, the simplest).** Set `Identity.PeerID` and
+  `Identity.PrivKey` of `index-provider` to those of the Kubo node, and leave `ProviderKey` and `ProviderID` out.
+  One key then signs everything, and the node publishes its own advertisement chain, which every indexer
+  accepts. `index-provider` and Kubo then share one peer ID, so publish and announce over HTTP only: keep the
+  default `Ingest.PublisherKind` (`http`), send announcements with `DirectAnnounce.URLs` and set
+  `DirectAnnounce.NoPubsubAnnounce` to `true`. Everything `index-provider` publishes goes into the node's chain.
+  `index-provider` still runs a libp2p host with the node's peer ID on `ProviderServer.ListenMultiaddr`; leave
+  `Bootstrap.Peers` empty and don't expose that port, so that it doesn't appear on the network next to the Kubo
+  node.
+- **A separate identity for `index-provider`.** Keep `index-provider`'s own `Identity` and set `ProviderKey`.
+  The advertisements are signed by the node's key, but their chain is published by `index-provider`'s peer.
+  Indexers accept this by default, but an indexer may accept a provider's chain only from the provider itself
+  or from a publisher it allows for that provider.
+
+With `ProviderID` empty, the advertisements carry the addresses that the node sends in its provide requests. With
+`ProviderID` set, they carry `Addrs`, so set `Addrs` too.
+
+To upgrade an existing setup:
+
+- **With the node's identity already:** nothing changes.
+- **With a separate identity:** before v0.17.0, the node's advertisements were signed with `index-provider`'s own
+  key, which does not conform to the IPNI specification. Add `ProviderKey` and keep the identity and the
+  datastore. The advertisement chain continues: new advertisements, including removals of content advertised
+  before, are signed by the node's key. Indexers that already indexed the chain keep indexing it. An indexer that
+  hasn't processed the older advertisements yet, such as a new one, indexes the chain only if it accepts
+  `index-provider`'s peer ID as a signer for the node (`SignersForProvider` in storetheindex). To keep the setup
+  as it was for now, set `UnsafeSignWithPublisherKey` instead (see below).
+
+Don't move an existing setup to the node's identity: `index-provider` keeps what it advertised under the
+identities it had, and after the move it can no longer remove those advertisements.
+
+Setups that already publish without the node's key can keep doing so for now by setting
+`"UnsafeSignWithPublisherKey": true` instead of `ProviderKey`. The node's advertisements are then signed with
+`index-provider`'s own key, as before. **This is unsafe and does not conform to the IPNI specification**, which
+requires every advertisement to be signed by its provider. Indexers reject such advertisements unless they are
+explicitly configured to accept them. The option will be removed; move to `ProviderKey`.
 
 Configure Kubo to publish into both DHT and IPNI:
 ```
@@ -250,6 +296,13 @@ content advertisement.
 
 `NotifyPut` and `NotifyRemove` are convinience wrappers on top of `Publish` that aim to help to construct advertisements. 
 They take care of such things as generating entry chunks, linking to the last published advertisement, signing and others. 
+Each advertisement is signed with the key of its provider: the publisher's own key, given with `WithPublisherPrivateKey`, 
+or one given with `WithProviderKeys`. Without that key they return `ErrNoProviderKey`, and `Publish` refuses an 
+advertisement not signed by its provider. `WithUnsafeSignWithPublisherKey` signs with the publisher's key for providers 
+without one, as older versions did; it does not conform to the IPNI specification, and indexers reject such 
+advertisements unless they are explicitly configured to accept them. 
+A provider that serves content over HTTP(S) needs no separate key: HTTP retrieval does not check the provider's peer ID, 
+so it can publish with the publisher's own ID as the provider ID (see [Providers that serve content over HTTP(S)](doc/publisher-config.md#providers-that-serve-content-over-https)). 
 `NotifyPut` can be also used to update metadata for a previously published advertisement 
 (for example in the case when a protocol has changed). That can be done by invoking `NotifyPut` with the same context ID 
 but different metadata field. `ErrAlreadyAdvertised` will be returned if both context ID and metadata have stayed the same.

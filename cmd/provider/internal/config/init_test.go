@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	crypto_pb "github.com/libp2p/go-libp2p/core/crypto/pb"
@@ -70,10 +72,16 @@ func TestSaveLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Saving over a world-readable file must still leave the private key
+	// readable by the owner only.
+	if err = os.WriteFile(cfgFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	err = cfg.Save(cfgFile)
 	if err != nil {
 		t.Fatal(err)
 	}
+	requireOwnerOnly(t, cfgFile)
 
 	cfg2, err := Load(cfgFile)
 	if err != nil {
@@ -86,5 +94,19 @@ func TestSaveLoad(t *testing.T) {
 
 	if !bytes.Equal(cfgBytes, cfg2Bytes) {
 		t.Fatal("config data different after being loaded")
+	}
+}
+
+func requireOwnerOnly(t *testing.T, filePath string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	stat, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := stat.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("file mode is %o, want 600", mode)
 	}
 }
