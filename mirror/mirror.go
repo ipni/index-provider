@@ -20,8 +20,11 @@ import (
 	"github.com/ipni/go-libipni/dagsync"
 	"github.com/ipni/go-libipni/dagsync/ipnisync"
 	"github.com/ipni/go-libipni/ingest/schema"
+	provider "github.com/ipni/index-provider"
 	"github.com/ipni/index-provider/engine/chunker"
+	"github.com/ipni/index-provider/internal/adsig"
 	"github.com/ipni/index-provider/metrics"
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"go.opentelemetry.io/otel/attribute"
@@ -29,6 +32,20 @@ import (
 )
 
 var log = logging.Logger("provider/mirror")
+
+// ErrChangesAd signals that mirroring would change an advertisement: remap
+// its entries, link it to another previous advertisement, or re-sign it. A
+// changed advertisement needs a new signature from its provider. Without the
+// provider's key, given with WithProviderKeys, the mirror refuses to change
+// it, unless WithUnsafeSignWithPublisherKey is set. The record of each
+// extended provider of a changed advertisement needs a new signature from that
+// extended provider too.
+//
+// The mirror does not copy an original advertisement that is not signed by
+// its provider either, or that has an extended provider whose record is not
+// signed by that extended provider, unless WithUnsafeSignWithPublisherKey is
+// set; it returns provider.ErrNotSignedByProvider for it.
+var ErrChangesAd = errors.New("mirror cannot change an advertisement signed by its provider")
 
 // Mirror provides the ability to mirror the advertisement chain of an existing provider, with
 // options to restructure entries as EntryChunk chain or HAMT.
@@ -109,6 +126,11 @@ func (m *Mirror) Start() error {
 	go func() {
 		ticker := time.NewTicker(m.syncInterval)
 		defer ticker.Stop()
+
+		// The ad the mirror is stopped at, and since when.
+		var stuckAd cid.Cid
+		var stuckSince time.Time
+
 		for {
 			var t time.Time
 			select {
@@ -116,6 +138,7 @@ func (m *Mirror) Start() error {
 			case <-ctx.Done():
 				return
 			}
+
 			log := log.With("time", t)
 			log.Info("checking for new advertisements")
 			mc, err := m.getLatestOriginalAdCid(ctx)
@@ -140,27 +163,43 @@ func (m *Mirror) Start() error {
 				continue
 			}
 
+			// The mirror stops at the first ad it fails to mirror, and tries it
+			// again at the next check. Going on would link the next ad past the
+			// failed one, and so change the chain its provider signed. Each
+			// mirrored ad is stored as the latest original with its copy.
+			failedAd := cid.Undef
 			for _, adCid := range syncedAdCids {
 				start := time.Now()
 				err := m.mirror(ctx, adCid)
-				elapsed := time.Since(start)
-				attr := metrics.Attributes.StatusSuccess
 				if err != nil {
-					attr = metrics.Attributes.StatusFailure
-					log.Errorw("Failed to mirror ad", "cid", adCid, "err", err)
-					// TODO add an option on what to do if the mirroring of an ad failed?
+					metrics.Mirror.ProcessDuration.Record(ctx,
+						time.Since(start).Milliseconds(),
+						metric.WithAttributeSet(attribute.NewSet(metrics.Attributes.StatusFailure)),
+					)
 					// TODO codify the errors and use the error code as an additional attribute in metrics.
+					if hint := stuckHint(err); hint != "" {
+						log.Errorw("Failed to mirror ad; stopping until the next check", "cid", adCid, "err", err, "hint", hint)
+					} else {
+						log.Errorw("Failed to mirror ad; stopping until the next check", "cid", adCid, "err", err)
+					}
+					failedAd = adCid
+					break
 				}
-				metrics.Mirror.ProcessDuration.Record(ctx, elapsed.Milliseconds(), metric.WithAttributeSet(attribute.NewSet(attr)))
+
+				metrics.Mirror.ProcessDuration.Record(
+					ctx,
+					time.Since(start).Milliseconds(),
+					metric.WithAttributeSet(attribute.NewSet(metrics.Attributes.StatusSuccess)),
+				)
+			}
+			if failedAd != stuckAd {
+				stuckAd, stuckSince = failedAd, time.Now()
 			}
 
-			syncedCount := len(syncedAdCids)
-			if syncedCount > 0 {
-				latestOriginal := syncedAdCids[syncedCount-1]
-				err = m.setLatestOriginalAdCid(ctx, latestOriginal)
-				if err != nil {
-					log.Errorw("Failed to store latest original ad cid", "cid", latestOriginal, "err", err)
-				}
+			if stuckAd != cid.Undef {
+				metrics.Mirror.StuckDuration.Record(ctx, int64(time.Since(stuckSince).Seconds()))
+			} else {
+				metrics.Mirror.StuckDuration.Record(ctx, 0)
 			}
 		}
 	}()
@@ -196,6 +235,25 @@ func (m *Mirror) mirror(ctx context.Context, adCid cid.Cid) error {
 		return err
 	}
 	log = log.With("originalSigner", origSigner)
+	provID, err := peer.Decode(ad.Provider)
+	if err != nil {
+		log.Errorw("Original ad has an invalid provider", "provider", ad.Provider, "err", err)
+		return fmt.Errorf("ad %s has an invalid provider: %w", adCid, err)
+	}
+	// The mirror copies a genuine chain: each ad signed by its provider. Only
+	// in unsafe mode does it copy ads signed by another key.
+	signedByProvider := origSigner == provID
+	if !signedByProvider && !m.unsafeSignWithPublisherKey {
+		log.Errorw("Original ad is not signed by its provider", "provider", provID)
+		return fmt.Errorf("ad %s, provider %s, signer %s: %w", adCid, provID, origSigner, provider.ErrNotSignedByProvider)
+	}
+	err = adsig.CheckExtendedProviders(ad, origSigner, func(signer, p peer.ID) bool {
+		return signer == p || m.unsafeSignWithPublisherKey
+	})
+	if err != nil {
+		log.Errorw("Original ad has an extended provider not signed by its provider", "err", err)
+		return fmt.Errorf("ad %s: %w", adCid, err)
+	}
 
 	var adChanged bool
 	// Mirror link to previous ad.
@@ -240,10 +298,31 @@ func (m *Mirror) mirror(ctx context.Context, adCid cid.Cid) error {
 	}
 	adChanged = adChanged || wasEntries != ad.Entries
 
-	// Only re-sign ad if the option is set or some content in the ad has changed.
+	// A changed ad needs a new signature from its provider. Only in unsafe
+	// mode does the mirror sign it with its own key, the publisher's.
 	if m.alwaysReSignAds || adChanged {
-		if err := ad.Sign(m.h.Peerstore().PrivKey(m.h.ID())); err != nil {
-			return err
+		key, haveProviderKey := m.providerKeys[provID]
+		switch {
+		case haveProviderKey && signedByProvider:
+		// The provider's key signs again only an ad its provider signed. An ad
+		// signed by another key, copied in unsafe mode, must not come out
+		// signed by the provider: the mirror does not repair a chain, which
+		// would need a policy of who may sign for whom.
+
+		case m.unsafeSignWithPublisherKey:
+			key = m.h.Peerstore().PrivKey(m.h.ID())
+
+		default:
+			log.Errorw("Mirroring would change the ad", "previousID", ad.PreviousID, "entries", ad.Entries)
+			return fmt.Errorf("mirroring ad %s: %w", adCid, ErrChangesAd)
+		}
+
+		if ad.ExtendedProvider == nil {
+			if err := ad.Sign(key); err != nil {
+				return err
+			}
+		} else if err := m.signWithExtendedProviders(ad, key); err != nil {
+			return fmt.Errorf("mirroring ad %s: %w", adCid, err)
 		}
 	}
 
@@ -267,16 +346,53 @@ func (m *Mirror) mirror(ctx context.Context, adCid cid.Cid) error {
 	}
 
 	mirroredAdCid := mirroredAdLink.(cidlink.Link).Cid
-	if err = m.setLatestMirroredAdCid(ctx, mirroredAdCid); err != nil {
+	if err = m.setLatestAdCids(ctx, adCid, mirroredAdCid); err != nil {
 		return err
 	}
 
 	m.pub.SetRoot(mirroredAdCid)
+	// The ad is mirrored. A failed announcement must not make the mirror
+	// mirror it again; the next announcement covers it.
 	if err = announce.Send(ctx, mirroredAdCid, m.pub.Addrs(), m.senders...); err != nil {
-		return err
+		log.Warnw("Failed to announce mirrored ad", "mirroredAdCid", mirroredAdCid, "err", err)
 	}
 	log.Infow("Mirrored successfully", "originalAdCid", adCid, "mirroredAdCid", mirroredAdCid)
 	return nil
+}
+
+// signWithExtendedProviders signs the changed ad with key, and the record of
+// each extended provider again with that provider's key. As with the ad
+// itself, a provider's key signs only a record its provider signed. In unsafe
+// mode, the mirror's own key signs the records of the other providers;
+// otherwise it returns ErrChangesAd for them. The record of the ad's own
+// provider is signed with key.
+func (m *Mirror) signWithExtendedProviders(ad *schema.Advertisement, key crypto.PrivKey) error {
+	keys := make(map[string]crypto.PrivKey, len(ad.ExtendedProvider.Providers))
+	for _, ep := range ad.ExtendedProvider.Providers {
+		if ep.ID == ad.Provider {
+			continue
+		}
+		epID, err := peer.Decode(ep.ID)
+		if err != nil {
+			return fmt.Errorf("invalid extended provider %q: %w", ep.ID, err)
+		}
+		signer, err := adsig.RecordSigner(ep)
+		if err != nil {
+			return fmt.Errorf("invalid signature of extended provider %s: %w", epID, err)
+		}
+		epKey, haveKey := m.providerKeys[epID]
+		switch {
+		case haveKey && signer == epID:
+		case m.unsafeSignWithPublisherKey:
+			epKey = m.h.Peerstore().PrivKey(m.h.ID())
+		default:
+			return fmt.Errorf("no key for extended provider %s: %w", epID, ErrChangesAd)
+		}
+		keys[ep.ID] = epKey
+	}
+	return ad.SignWithExtendedProviders(key, func(id string) (crypto.PrivKey, error) {
+		return keys[id], nil
+	})
 }
 
 func (m *Mirror) storageReadOpener(lctx linking.LinkContext, lnk datamodel.Link) (io.Reader, error) {
@@ -390,7 +506,11 @@ func (m *Mirror) syncAds(ctx context.Context, stopAtCid cid.Cid, depthLimit int6
 	}
 	startSync := time.Now()
 	var syncedAdCids []cid.Cid
-	_, err := m.sub.SyncAdChain(ctx, m.source, dagsync.WithHeadAdCid(stopAtCid), dagsync.ScopedDepthLimit(depthLimit),
+	// The mirror stops at the latest original ad it mirrored, or else at the
+	// depth limit, never at the latest ad dagsync synced: an ad the mirror
+	// failed to mirror must be synced again, to be tried again.
+	_, err := m.sub.SyncAdChain(ctx, m.source, dagsync.WithStopAdCid(stopAtCid), dagsync.WithAdsResync(true),
+		dagsync.ScopedDepthLimit(depthLimit),
 		dagsync.ScopedBlockHook(func(id peer.ID, c cid.Cid, actions dagsync.SegmentSyncActions) {
 			// TODO: set actions next segment link to ad previous id if it is present. For
 			//      now segmentation is disabled.
@@ -411,4 +531,19 @@ func (m *Mirror) syncAds(ctx context.Context, stopAtCid cid.Cid, depthLimit int6
 	}
 	metrics.Mirror.SyncDuration.Record(ctx, elapsedSync.Milliseconds(), metric.WithAttributeSet(attribute.NewSet(attr)))
 	return syncedAdCids, err
+}
+
+// stuckHint returns what an operator can do about a failure to mirror an ad
+// that retrying cannot fix, or "" for other failures.
+func stuckHint(err error) string {
+	switch {
+	case errors.Is(err, ErrChangesAd):
+		return "the ad must be changed, which needs its provider's signature: give the mirror the provider's key " +
+			"(WithProviderKeys, provider mirror --providerKeyPath), set WithUnsafeSignWithPublisherKey (--unsafeSignWithPublisherKey), " +
+			"or start the mirror with an empty datastore to copy the chain again"
+	case errors.Is(err, provider.ErrNotSignedByProvider):
+		return "the source published an ad not signed by its provider, which the mirror does not copy; " +
+			"set WithUnsafeSignWithPublisherKey (--unsafeSignWithPublisherKey) to copy it anyway"
+	}
+	return ""
 }

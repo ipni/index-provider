@@ -28,11 +28,7 @@ func CheckExtendedProviders(ad *schema.Advertisement, adSigner peer.ID, allowed 
 		if err != nil {
 			return fmt.Errorf("invalid extended provider %q: %w", ep.ID, err)
 		}
-		envelope, err := record.UnmarshalEnvelope(ep.Signature)
-		if err != nil {
-			return fmt.Errorf("invalid signature of extended provider %s: %w", epID, err)
-		}
-		signer, err := peer.IDFromPublicKey(envelope.PublicKey)
+		signer, err := RecordSigner(ep)
 		if err != nil {
 			return fmt.Errorf("invalid signature of extended provider %s: %w", epID, err)
 		}
@@ -42,4 +38,14 @@ func CheckExtendedProviders(ad *schema.Advertisement, adSigner peer.ID, allowed 
 		return fmt.Errorf("%w: extended provider %s, signer %s", provider.ErrNotSignedByProvider, epID, signer)
 	}
 	return nil
+}
+
+// RecordSigner returns the peer ID of the key that signed the record of the
+// extended provider ep. It does not verify the signature.
+func RecordSigner(ep schema.Provider) (peer.ID, error) {
+	envelope, err := record.UnmarshalEnvelope(ep.Signature)
+	if err != nil {
+		return "", err
+	}
+	return peer.IDFromPublicKey(envelope.PublicKey)
 }

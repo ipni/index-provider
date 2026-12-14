@@ -36,6 +36,10 @@ type (
 		skipRemapOnEntriesTypeMatch bool
 		entriesRemapPrototype       schema.TypedPrototype
 		alwaysReSignAds             bool
+		unsafeSignWithPublisherKey  bool
+		// providerKeys holds the private keys of providers whose
+		// advertisements the mirror may change, by provider ID.
+		providerKeys map[peer.ID]p2pcrypto.PrivKey
 	}
 )
 
@@ -55,6 +59,19 @@ func newOptions(o ...Option) (*options, error) {
 		if err := apply(&opts); err != nil {
 			return nil, err
 		}
+	}
+	// An advertisement is signed by its provider. Without the provider's key
+	// the mirror cannot change an advertisement, and copies each one as it
+	// is.
+	if opts.unsafeSignWithPublisherKey {
+		log.Warn(
+			"Mirror copies advertisements not signed by their provider, " +
+				"and signs changed advertisements with its own key. " +
+				"This does not conform to the IPNI specification, " +
+				"and indexers may reject them.",
+		)
+	} else if (opts.remapEntriesEnabled() || opts.alwaysReSignAds) && len(opts.providerKeys) == 0 {
+		return nil, ErrChangesAd
 	}
 	if opts.h == nil {
 		var err error
@@ -118,7 +135,12 @@ func WithHost(h host.Host, privKey p2pcrypto.PrivKey) Option {
 // structure with the given chunk size.
 // If unset, the original structure is mirrored without change.
 //
-// See: WithSkipRemapOnEntriesTypeMatch, WithHamtRemapper.
+// Remapping changes the advertisement, so the mirror signs it again with the
+// key of its provider, given with WithProviderKeys. The mirror refuses to
+// remap the advertisements of providers whose keys it does not have, and New
+// returns ErrChangesAd when it has no provider keys at all.
+//
+// See: WithSkipRemapOnEntriesTypeMatch, WithHamtRemapper, WithProviderKeys.
 func WithEntryChunkRemapper(chunkSize int) Option {
 	return func(o *options) error {
 		o.entriesRemapPrototype = stischema.EntryChunkPrototype
@@ -131,7 +153,12 @@ func WithEntryChunkRemapper(chunkSize int) Option {
 // structure with the given bit-width and bucket size.
 // If unset, the original structure is mirrored without change.
 //
-// See: WithSkipRemapOnEntriesTypeMatch, WithEntryChunkRemapper.
+// Remapping changes the advertisement, so the mirror signs it again with the
+// key of its provider, given with WithProviderKeys. The mirror refuses to
+// remap the advertisements of providers whose keys it does not have, and New
+// returns ErrChangesAd when it has no provider keys at all.
+//
+// See: WithSkipRemapOnEntriesTypeMatch, WithEntryChunkRemapper, WithProviderKeys.
 func WithHamtRemapper(hashAlg multicodec.Code, bitwidth, bucketSize int) Option {
 	return func(o *options) error {
 		o.entriesRemapPrototype = hamt.HashMapRootPrototype
@@ -223,13 +250,61 @@ func WithTopicName(t string) Option {
 	}
 }
 
-// WithAlwaysReSignAds specifies whether every mirrored ad should be resigned by the mirror identity
-// regardless of weather the advertisement content is changed as a result of mirroring or not.
-// By default, advertisements are only re-signed if: 1) the link to previous advertisement is not
-// changed, and 2) link to entries is not changed.
+// WithAlwaysReSignAds specifies whether every mirrored ad should be signed again,
+// regardless of whether the advertisement content is changed as a result of mirroring or not.
+// An advertisement is signed again with the key of its provider, given with WithProviderKeys;
+// the mirror refuses to re-sign the advertisements of providers whose keys it does not have,
+// and New returns ErrChangesAd when this option is set to true and it has no provider keys
+// at all.
 func WithAlwaysReSignAds(r bool) Option {
 	return func(o *options) error {
 		o.alwaysReSignAds = r
+		return nil
+	}
+}
+
+// WithProviderKeys adds the private keys of providers whose advertisements the
+// mirror may change: remap their entries, link them to another previous
+// advertisement, or sign them again with WithAlwaysReSignAds. A changed
+// advertisement is signed again with the key of its provider, so it stays
+// signed by its provider; the record of each of its extended providers is
+// signed again with that extended provider's key. A key never signs an
+// advertisement or record its provider did not sign. Each key's provider ID
+// is derived from its public key.
+func WithProviderKeys(keys ...p2pcrypto.PrivKey) Option {
+	return func(o *options) error {
+		if o.providerKeys == nil {
+			o.providerKeys = make(map[peer.ID]p2pcrypto.PrivKey, len(keys))
+		}
+		for _, key := range keys {
+			if key == nil {
+				return errors.New("nil provider key")
+			}
+			id, err := peer.IDFromPrivateKey(key)
+			if err != nil {
+				return fmt.Errorf("cannot get peer ID from provider key: %w", err)
+			}
+			o.providerKeys[id] = key
+		}
+		return nil
+	}
+}
+
+// WithUnsafeSignWithPublisherKey makes the mirror behave as it did before it
+// required advertisements to be signed by their provider: it copies
+// advertisements signed by another key, and it signs the advertisements it
+// changes, for providers whose keys it does not have, with its own key, the
+// publisher's.
+//
+// This is not safe, and it does not conform to the IPNI specification: an
+// advertisement must be signed by its provider, so that nobody can publish
+// records in the name of a provider without its consent. Indexers reject
+// advertisements signed this way, unless they are explicitly configured to
+// accept this publisher for the provider. The option exists only so that
+// mirrors that already work this way keep working, and it will be removed.
+func WithUnsafeSignWithPublisherKey(enable bool) Option {
+	return func(o *options) error {
+		o.unsafeSignWithPublisherKey = enable
 		return nil
 	}
 }
