@@ -18,6 +18,7 @@ import (
 	"github.com/ipfs/go-test/random"
 	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
 	"github.com/ipni/go-libipni/metadata"
+	provider "github.com/ipni/index-provider"
 	drouting "github.com/ipni/index-provider/delegatedrouting"
 	"github.com/ipni/index-provider/engine"
 	mock_provider "github.com/ipni/index-provider/mock"
@@ -111,6 +112,49 @@ func TestRetryWithBackOffStopsRetryingOnSuccess(t *testing.T) {
 	require.Nil(t, err)
 }
 
+func TestRetryWithBackOffStopsOnPermanentError(t *testing.T) {
+	start := time.Now()
+	attempts := 0
+	err := drouting.RetryWithBackoff(func() error {
+		attempts++
+		return fmt.Errorf("wrapped: %w", provider.ErrNoProviderKey)
+	}, time.Second, 3)
+
+	require.Equal(t, 1, attempts)
+	require.Less(t, time.Since(start), time.Second)
+	require.ErrorIs(t, err, provider.ErrNoProviderKey)
+}
+
+// Without the provider's key, the engine cannot publish the provider's ads.
+// That cannot change by retrying, so the listener does not retry.
+func TestProvideWithoutProviderKeyDoesNotRetry(t *testing.T) {
+	h, err := libp2p.New()
+	require.NoError(t, err)
+	pID, priv, _ := random.Identity()
+	ctx := context.Background()
+
+	// The engine is not given the provider's key.
+	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	require.NoError(t, err)
+	require.NoError(t, engine.Start(ctx))
+	defer engine.Shutdown()
+
+	ip, err := drouting.New(ctx, engine, time.Hour, 2, 1000, "", nil, datastore.NewMapDatastore(), testNonceGen)
+	require.NoError(t, err)
+	client, server := createClientAndServer(t, ip, newAddrInfo(t, pID), priv)
+	defer server.Close()
+
+	// Two CIDs fill a chunk, and the third makes the listener publish it.
+	// Retrying would take 5s and 10s more.
+	start := time.Now()
+	provideMany(t, client, ctx, []cid.Cid{newCid("test1"), newCid("test2"), newCid("test3")})
+	require.Less(t, time.Since(start), 5*time.Second)
+
+	c, _, err := engine.GetLatestAdv(ctx)
+	require.NoError(t, err)
+	require.Equal(t, cid.Undef, c, "no advertisement can be published without the provider's key")
+}
+
 func TestProvideRoundtrip(t *testing.T) {
 	ttl := 24 * time.Hour
 	chunkSize := 2
@@ -122,7 +166,11 @@ func TestProvideRoundtrip(t *testing.T) {
 
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()
@@ -181,7 +229,11 @@ func TestProvideRoundtripWithRemove(t *testing.T) {
 	pID, priv, _ := random.Identity()
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()
@@ -1178,7 +1230,11 @@ func TestShouldSplitSnapshotIntoMultipleChunksAndReadThemBack(t *testing.T) {
 	pID, priv, _ := random.Identity()
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()
@@ -1243,7 +1299,11 @@ func TestShouldCleanUpOldSnapshotChunksAfterStoringNewOnes(t *testing.T) {
 	pID, priv, _ := random.Identity()
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()
@@ -1290,7 +1350,11 @@ func TestShouldRecogniseLegacySnapshot(t *testing.T) {
 	pID, priv, _ := random.Identity()
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 
@@ -8,6 +9,7 @@ import (
 	dssync "github.com/ipfs/go-datastore/sync"
 	"github.com/ipld/go-ipld-prime"
 	_ "github.com/ipni/go-libipni/maurl"
+	provider "github.com/ipni/index-provider"
 	"github.com/ipni/index-provider/engine/chunker"
 	"github.com/ipni/index-provider/engine/policy"
 	"github.com/libp2p/go-libp2p"
@@ -53,11 +55,11 @@ type (
 		ds datastore.Batching
 		h  host.Host
 
-		// key is always initialized from the host peerstore.
-		// Setting an explicit identity must not be exposed unless it is tightly coupled with the
-		// host identity. Otherwise, the signature of advertisement will not match the libp2p host
-		// ID.
-		key crypto.PrivKey
+		// publisherKey is the publisher's private key, given with
+		// WithPublisherPrivateKey or taken from the host's peerstore. It signs the
+		// head of the advertisement chain, and the advertisements of its own
+		// provider.
+		publisherKey crypto.PrivKey
 
 		// It is important to not to change this parameter when running against
 		// existing datastores. The reason for that is to maintain backward
@@ -67,6 +69,17 @@ type (
 		// overidden from the NotifyPut and Notify Remove method, otherwise the
 		// default configured provider will be assumed.
 		provider peer.AddrInfo
+
+		// providerKeys holds the private key of each provider the engine
+		// signs advertisements for, by provider ID. It always holds
+		// publisherKey.
+		providerKeys map[peer.ID]crypto.PrivKey
+		// publisherID is the publisher's peer ID, derived from
+		// publisherKey.
+		publisherID peer.ID
+		// unsafeSignWithPublisherKey makes the engine sign advertisements
+		// with publisherKey for providers it has no key for.
+		unsafeSignWithPublisherKey bool
 
 		// ---- publisher config ----
 
@@ -135,7 +148,13 @@ func newOptions(o ...Option) (*options, error) {
 		opts.ds = dssync.MutexWrap(datastore.NewMapDatastore())
 	}
 
-	if (opts.key == nil || len(opts.provider.Addrs) == 0 || opts.provider.ID == "") && opts.h == nil {
+	hostGiven := opts.h != nil
+	// The engine would create a host for the addresses, and so publish for the
+	// publisher's ID at the addresses of a host with another ID.
+	if !hostGiven && opts.publisherKey != nil && opts.provider.ID == "" && len(opts.provider.Addrs) == 0 {
+		return nil, errors.New("WithPublisherPrivateKey needs WithHost, WithProvider or WithRetrievalAddrs: the provider's addresses would belong to a new host with another peer ID")
+	}
+	if (opts.publisherKey == nil || len(opts.provider.Addrs) == 0 || opts.provider.ID == "") && opts.h == nil {
 		// need a host
 		h, err := libp2p.New()
 		if err != nil {
@@ -145,25 +164,83 @@ func newOptions(o ...Option) (*options, error) {
 		opts.h = h
 	}
 
-	if opts.key == nil {
+	if opts.publisherKey == nil {
 		// Initialize private key from libp2p host
-		opts.key = opts.h.Peerstore().PrivKey(opts.h.ID())
+		opts.publisherKey = opts.h.Peerstore().PrivKey(opts.h.ID())
 	}
 	// Defensively check that host's self private key is indeed set.
-	if opts.key == nil {
+	if opts.publisherKey == nil {
 		return nil, fmt.Errorf("cannot find private key in self peerstore; libp2p host is misconfigured")
+	}
+	publisherID, err := peer.IDFromPrivateKey(opts.publisherKey)
+	if err != nil {
+		return nil, fmt.Errorf("cannot get peer ID from private key: %w", err)
+	}
+	opts.publisherID = publisherID
+	if opts.providerKeys == nil {
+		opts.providerKeys = make(map[peer.ID]crypto.PrivKey, 1)
+	}
+	opts.providerKeys[publisherID] = opts.publisherKey
+	// The host's own key signs the advertisements of the host's ID. Given a
+	// publisher key and a provider, the engine may have no host.
+	if opts.h != nil {
+		if hostKey := opts.h.Peerstore().PrivKey(opts.h.ID()); hostKey != nil {
+			if _, ok := opts.providerKeys[opts.h.ID()]; !ok {
+				opts.providerKeys[opts.h.ID()] = hostKey
+			}
+		}
+	}
+	// A default provider set with WithProvider must have a key, or
+	// NotifyPut and NotifyRemove without a provider could never publish.
+	if opts.provider.ID != "" && !opts.unsafeSignWithPublisherKey {
+		if _, ok := opts.providerKeys[opts.provider.ID]; !ok {
+			return nil, fmt.Errorf("%w: WithProvider names %s, but the engine has no key for it; give it with WithProviderKeys, or set WithUnsafeSignWithPublisherKey",
+				provider.ErrNoProviderKey, opts.provider.ID)
+		}
+	}
+	if opts.unsafeSignWithPublisherKey {
+		log.Warnw("Advertisements for providers without their own key are signed with the publisher's key. "+
+			"This does not conform to the IPNI specification, and indexers reject them unless explicitly configured to accept them.", "publisher", publisherID)
 	}
 
 	if len(opts.provider.Addrs) == 0 {
 		opts.provider.Addrs = opts.h.Addrs()
 		log.Infow("Retrieval address not configured; using host listen addresses instead.", "retrievalAddrs", opts.provider.Addrs)
 	}
-	if opts.provider.ID == "" {
+	switch {
+	case opts.provider.ID != "":
+		// Set with WithProvider; keep it.
+	case hostGiven:
 		opts.provider.ID = opts.h.ID()
 		log.Infow("Retrieval ID not configured; using host ID instead.", "retrievalID", opts.provider.ID)
+	default:
+		// A host the engine created has a new ID each time.
+		opts.provider.ID = publisherID
+		log.Infow("Retrieval ID not configured; using the publisher's ID instead.", "retrievalID", opts.provider.ID)
 	}
 
 	return opts, nil
+}
+
+// providerKey returns the key that signs advertisements for the provider p.
+// That is the provider's own key. Without it, it is the
+// publisher's key if WithUnsafeSignWithPublisherKey is set, and otherwise
+// providerKey returns provider.ErrNoProviderKey.
+func (o *options) providerKey(p peer.ID) (crypto.PrivKey, error) {
+	key, ok := o.providerKeys[p]
+	if !ok {
+		if o.unsafeSignWithPublisherKey {
+			return o.publisherKey, nil
+		}
+		return nil, fmt.Errorf("%w: %s", provider.ErrNoProviderKey, p)
+	}
+	return key, nil
+}
+
+// signerAllowed reports whether an advertisement for provider may be signed
+// by signer.
+func (o *options) signerAllowed(signer, provider peer.ID) bool {
+	return signer == provider || (o.unsafeSignWithPublisherKey && signer == o.publisherID)
 }
 
 func (o *options) retrievalAddrsAsString() []string {
@@ -337,6 +414,10 @@ func WithTopic(t *pubsub.Topic) Option {
 // WithHost specifies the host to which the provider engine belongs.
 // If unspecified, a host is created automatically.
 // See: libp2p.New.
+//
+// Without WithProvider, the host's ID is the provider's ID, and the host's
+// private key signs its advertisements. Without WithHost and WithProvider,
+// the provider's ID is the publisher's ID.
 func WithHost(h host.Host) Option {
 	return func(o *options) error {
 		o.h = h
@@ -383,7 +464,10 @@ func WithSyncPolicy(syncPolicy *policy.Policy) Option {
 }
 
 // WithProvider sets the peer and addresses for the provider to put in indexing advertisements.
-// This value overrides `WithRetrievalAddrs`
+// This value overrides `WithRetrievalAddrs`. The engine must have the
+// provider's key, given with WithProviderKeys, unless the provider is the
+// engine's own identity or WithUnsafeSignWithPublisherKey is set; otherwise New
+// returns provider.ErrNoProviderKey.
 func WithProvider(provider peer.AddrInfo) Option {
 	return func(o *options) error {
 		o.provider = provider
@@ -391,11 +475,70 @@ func WithProvider(provider peer.AddrInfo) Option {
 	}
 }
 
-func WithPrivateKey(key crypto.PrivKey) Option {
+// WithProviderKeys adds the private keys of providers that the engine
+// publishes advertisements for, other than the provider of the engine's own
+// key. An advertisement is signed by the key of its provider, so the engine
+// publishes advertisements only for providers whose keys it has. Each key's
+// provider ID is derived from its public key.
+func WithProviderKeys(keys ...crypto.PrivKey) Option {
 	return func(o *options) error {
-		o.key = key
+		if o.providerKeys == nil {
+			o.providerKeys = make(map[peer.ID]crypto.PrivKey, len(keys))
+		}
+		for _, key := range keys {
+			if key == nil {
+				return errors.New("nil provider key")
+			}
+			id, err := peer.IDFromPrivateKey(key)
+			if err != nil {
+				return fmt.Errorf("cannot get peer ID from provider key: %w", err)
+			}
+			o.providerKeys[id] = key
+		}
 		return nil
 	}
+}
+
+// WithUnsafeSignWithPublisherKey makes the engine sign advertisements for
+// providers it has no key for with the publisher's key, as index-provider did
+// before it required the provider's key.
+//
+// This is not safe, and it does not conform to the IPNI specification: an
+// advertisement must be signed by its provider. Indexers reject
+// advertisements signed this way, unless they are explicitly configured to
+// accept this publisher for the provider. The option exists only so that
+// providers that already publish this way keep working until they sign with
+// their own keys, and it will be removed.
+func WithUnsafeSignWithPublisherKey(enable bool) Option {
+	return func(o *options) error {
+		o.unsafeSignWithPublisherKey = enable
+		return nil
+	}
+}
+
+// WithPublisherPrivateKey sets the publisher's private key. It signs the head
+// of the advertisement chain, and the advertisements of the provider with the
+// same ID; advertisements for other providers need their keys, given with
+// WithProviderKeys. Without this option, the private key of the engine's
+// libp2p host is used.
+//
+// With this option, the engine also needs WithHost, WithProvider or
+// WithRetrievalAddrs. Otherwise New fails: the provider's addresses would be
+// those of a new host, with another peer ID.
+func WithPublisherPrivateKey(key crypto.PrivKey) Option {
+	return func(o *options) error {
+		o.publisherKey = key
+		return nil
+	}
+}
+
+// WithPrivateKey sets the publisher's private key.
+//
+// Deprecated: Use WithPublisherPrivateKey.
+//
+//go:fix inline
+func WithPrivateKey(key crypto.PrivKey) Option {
+	return WithPublisherPrivateKey(key)
 }
 
 // WithDirectAnnounce sets indexer URLs to send direct HTTP announcements to.

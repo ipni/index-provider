@@ -82,7 +82,11 @@ func TestShouldProcessMillionCIDsInThirtySeconds(t *testing.T) {
 	pID, priv, _ := random.Identity()
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()

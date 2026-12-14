@@ -609,6 +609,10 @@ func (listener *Listener) flushWorker(ctx context.Context) {
 	}
 }
 
+// RetryWithBackoff calls f until it succeeds, up to times attempts, sleeping
+// between attempts for initialInterval, doubled after each one. An error that
+// matches provider.ErrPermanent is returned at once, without retrying:
+// retrying cannot fix it.
 func RetryWithBackoff(f func() error, initialInterval time.Duration, times int) error {
 	sleepTime := initialInterval
 	attempt := 0
@@ -616,6 +620,9 @@ func RetryWithBackoff(f func() error, initialInterval time.Duration, times int) 
 		err := f()
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, provider.ErrPermanent) {
+			return err
 		}
 		attempt++
 		if attempt == times {

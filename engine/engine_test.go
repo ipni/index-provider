@@ -96,7 +96,7 @@ func TestEngine_PublishLocal(t *testing.T) {
 		ContextID: []byte("fish"),
 		Metadata:  mdBytes,
 	}
-	err = wantAd.Sign(subject.Key())
+	err = wantAd.Sign(subject.PublisherKey())
 	require.NoError(t, err)
 
 	gotPublishedAdCid, err := subject.PublishLocal(ctx, wantAd)
@@ -107,6 +107,93 @@ func TestEngine_PublishLocal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, &wantAd, gotLatestAd)
 	require.Equal(t, gotLatestAdCid, gotPublishedAdCid)
+}
+
+func TestEngine_PublishLocalRefusesAdNotSignedByProvider(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	t.Cleanup(cancel)
+
+	subject, err := engine.New()
+	require.NoError(t, err)
+	err = subject.Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, subject.Shutdown())
+	})
+
+	otherID, otherKey, _ := random.Identity()
+	md := metadata.Default.New(metadata.Bitswap{})
+	mdBytes, err := md.MarshalBinary()
+	require.NoError(t, err)
+	ad := schema.Advertisement{
+		Provider:  otherID.String(),
+		Addresses: testutil.MultiAddsToString(subject.Host().Addrs()),
+		Entries:   schema.NoEntries,
+		ContextID: []byte("fish"),
+		Metadata:  mdBytes,
+	}
+
+	// Signed by the engine's key, not by the key of the ad's provider.
+	require.NoError(t, ad.Sign(subject.PublisherKey()))
+	_, err = subject.PublishLocal(ctx, ad)
+	require.ErrorIs(t, err, provider.ErrNotSignedByProvider)
+	_, err = subject.Publish(ctx, ad)
+	require.ErrorIs(t, err, provider.ErrNotSignedByProvider)
+
+	gotLatestAdCid, _, err := subject.GetLatestAdv(ctx)
+	require.NoError(t, err)
+	require.Equal(t, cid.Undef, gotLatestAdCid)
+
+	// Signed by the key of the ad's provider.
+	require.NoError(t, ad.Sign(otherKey))
+	gotPublishedAdCid, err := subject.PublishLocal(ctx, ad)
+	require.NoError(t, err)
+	require.NotEqual(t, cid.Undef, gotPublishedAdCid)
+}
+
+func TestEngine_NotifyRefusesProviderWithoutKey(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	t.Cleanup(cancel)
+
+	mhs := random.Multihashes(42)
+
+	subject, err := engine.New()
+	require.NoError(t, err)
+	err = subject.Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, subject.Shutdown())
+	})
+	subject.RegisterMultihashLister(func(ctx context.Context, p peer.ID, contextID []byte) (provider.MultihashIterator, error) {
+		return provider.SliceMultihashIterator(mhs), nil
+	})
+
+	otherID, _, _ := random.Identity()
+	_, err = subject.NotifyPut(ctx, &peer.AddrInfo{ID: otherID, Addrs: subject.Host().Addrs()}, []byte("fish"), metadata.Default.New(metadata.Bitswap{}))
+	require.ErrorIs(t, err, provider.ErrNoProviderKey)
+	_, err = subject.NotifyRemove(ctx, otherID, []byte("fish"))
+	require.ErrorIs(t, err, provider.ErrNoProviderKey)
+
+	gotLatestAdCid, _, err := subject.GetLatestAdv(ctx)
+	require.NoError(t, err)
+	require.Equal(t, cid.Undef, gotLatestAdCid)
+
+	// The engine still publishes for its own provider.
+	_, err = subject.NotifyPut(ctx, nil, []byte("fish"), metadata.Default.New(metadata.Bitswap{}))
+	require.NoError(t, err)
+}
+
+func TestEngine_DefaultProviderIsTheIDOfThePrivateKey(t *testing.T) {
+	_, key, _ := random.Identity()
+	// Without a host or provider, the addresses must be given.
+	_, err := engine.New(engine.WithPublisherPrivateKey(key))
+	require.ErrorContains(t, err, "WithPublisherPrivateKey needs WithHost, WithProvider or WithRetrievalAddrs")
+
+	subject, err := engine.New(engine.WithPublisherPrivateKey(key), engine.WithRetrievalAddrs("/dns4/content.example.com/tcp/443/https"))
+	require.NoError(t, err)
+	wantID, err := peer.IDFromPrivateKey(key)
+	require.NoError(t, err)
+	require.Equal(t, wantID, subject.ProviderID())
 }
 
 func TestEngine_PublishWithLibp2pHttpPublisher(t *testing.T) {
@@ -254,7 +341,7 @@ func TestEngine_PublishWithLibp2pHttpPublisher(t *testing.T) {
 		ContextID: wantContextID,
 		Metadata:  mdBytes,
 	}
-	err = wantAd.Sign(subject.Key())
+	err = wantAd.Sign(subject.PublisherKey())
 	require.NoError(t, err)
 
 	gotPublishedAdCid, err := subject.Publish(ctx, wantAd)
@@ -411,7 +498,8 @@ func TestEngine_NotifyRemoveWithCustomProvider(t *testing.T) {
 	rnd := random.New()
 	mhs := rnd.Multihashes(42)
 
-	subject, err := engine.New()
+	providerId, providerKey, _ := rnd.Identity()
+	subject, err := engine.New(engine.WithProviderKeys(providerKey))
 	require.NoError(t, err)
 	err = subject.Start(ctx)
 	require.NoError(t, err)
@@ -425,7 +513,6 @@ func TestEngine_NotifyRemoveWithCustomProvider(t *testing.T) {
 		return nil, errors.New("not found")
 	})
 
-	providerId, _, _ := rnd.Identity()
 	providerAddrs, _ := multiaddr.NewMultiaddr("/ip4/0.0.0.0/tcp/1234/http")
 
 	_, err = subject.NotifyPut(ctx, &peer.AddrInfo{ID: providerId, Addrs: []multiaddr.Multiaddr{providerAddrs}}, wantContextID, metadata.Default.New(metadata.Bitswap{}))
@@ -448,12 +535,12 @@ func TestEngine_ProducesSingleChainForMultipleProviders(t *testing.T) {
 	mhs1 := randMhs[:42]
 	mhs2 := randMhs[42:]
 
-	provider1id, _, _ := rnd.Identity()
+	provider1id, provider1Key, _ := rnd.Identity()
 	provider1Addrs, _ := multiaddr.NewMultiaddr("/ip4/0.0.0.0/tcp/1234/http")
-	provider2id, _, _ := rnd.Identity()
+	provider2id, provider2Key, _ := rnd.Identity()
 	provider2Addrs, _ := multiaddr.NewMultiaddr("/ip4/0.0.0.0/tcp/4321/http")
 
-	subject, err := engine.New()
+	subject, err := engine.New(engine.WithProviderKeys(provider1Key, provider2Key))
 	require.NoError(t, err)
 	err = subject.Start(ctx)
 	require.NoError(t, err)
@@ -532,7 +619,8 @@ func TestEngine_VerifyErrAlreadyAdvertised(t *testing.T) {
 	rnd := random.New()
 	mhs := rnd.Multihashes(42)
 
-	subject, err := engine.New()
+	p, pKey, _ := rnd.Identity()
+	subject, err := engine.New(engine.WithProviderKeys(pKey))
 	require.NoError(t, err)
 	err = subject.Start(ctx)
 	require.NoError(t, err)
@@ -553,7 +641,6 @@ func TestEngine_VerifyErrAlreadyAdvertised(t *testing.T) {
 	_, err = subject.NotifyPut(ctx, nil, wantContextID, metadata.Default.New(metadata.Bitswap{}))
 	require.Error(t, err, provider.ErrAlreadyAdvertised)
 
-	p, _, _ := rnd.Identity()
 	_, err = subject.NotifyPut(ctx, &peer.AddrInfo{ID: p}, wantContextID, metadata.Default.New(metadata.Bitswap{}))
 	require.NoError(t, err, provider.ErrAlreadyAdvertised)
 }
@@ -565,12 +652,12 @@ func TestEngine_ShouldHaveSameChunksInChunkerForSameCIDs(t *testing.T) {
 	rnd := random.New()
 	mhs := rnd.Multihashes(42)
 
-	provider1id, _, _ := rnd.Identity()
+	provider1id, provider1Key, _ := rnd.Identity()
 	provider1Addrs, _ := multiaddr.NewMultiaddr("/ip4/0.0.0.0/tcp/1234/http")
-	provider2id, _, _ := rnd.Identity()
+	provider2id, provider2Key, _ := rnd.Identity()
 	provider2Addrs, _ := multiaddr.NewMultiaddr("/ip4/0.0.0.0/tcp/4321/http")
 
-	subject, err := engine.New()
+	subject, err := engine.New(engine.WithProviderKeys(provider1Key, provider2Key))
 	require.NoError(t, err)
 	err = subject.Start(ctx)
 	require.NoError(t, err)
@@ -628,7 +715,16 @@ func TestEngine_DatastoreBackwardsCompatibilityTest(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	t.Cleanup(cancel)
-	subject, err := engine.New(engine.WithDatastore(ds), engine.WithProvider(peer.AddrInfo{ID: pID, Addrs: []multiaddr.Multiaddr{ma1, ma2, ma3}}))
+	newPID, newKey, _ := random.Identity()
+	oldProvider := engine.WithProvider(peer.AddrInfo{ID: pID, Addrs: []multiaddr.Multiaddr{ma1, ma2, ma3}})
+
+	// The datastore was generated by an engine that signed advertisements for
+	// its provider without the provider's key. That configuration is refused.
+	_, err := engine.New(engine.WithDatastore(ds), oldProvider, engine.WithProviderKeys(newKey))
+	require.ErrorIs(t, err, provider.ErrNoProviderKey)
+
+	// With the unsafe option, as before.
+	subject, err := engine.New(engine.WithDatastore(ds), oldProvider, engine.WithProviderKeys(newKey), engine.WithUnsafeSignWithPublisherKey(true))
 	require.NoError(t, err)
 	err = subject.Start(ctx)
 	require.NoError(t, err)
@@ -657,10 +753,6 @@ func TestEngine_DatastoreBackwardsCompatibilityTest(t *testing.T) {
 	require.NoError(t, err)
 	verifyAd(t, ctx, subject, createAd(t, []byte("byte"), "QmPxKFBM2A7VZURXZhZLCpEnhMFtZ7WSZwFLneFEiYneES", []string{"/ip6/::1/tcp/62698", "/ip4/192.168.1.161/tcp/62695", "/ip4/127.0.0.1/tcp/62695"}, "baguqeera7k7x5kayh2yzp44wq6cd3i2z24o5rxyyedkwtgmwkaq63npcig4q", false, ""), ad)
 
-	// try to create a deplicate to make sure that they are processed correctly against the previously created datastore
-	_, err = subject.NotifyPut(ctx, nil, []byte("tree"), metadata.Default.New(metadata.Bitswap{}))
-	require.Equal(t, provider.ErrAlreadyAdvertised, err)
-
 	mmap := make(map[string][]multihash.Multihash)
 	subject.RegisterMultihashLister(func(ctx context.Context, p peer.ID, contextID []byte) (provider.MultihashIterator, error) {
 		if _, ok := mmap[string(contextID)]; !ok {
@@ -669,21 +761,14 @@ func TestEngine_DatastoreBackwardsCompatibilityTest(t *testing.T) {
 		return provider.SliceMultihashIterator(mmap[string(contextID)]), nil
 	})
 
-	// publishing new add for the default provider
-	adId, err := subject.NotifyPut(ctx, nil, []byte("pong"), metadata.Default.New(metadata.Bitswap{}))
+	// Publishing for a provider whose key the engine has extends the existing
+	// chain, signed by that provider.
+	adId, err := subject.NotifyPut(ctx, &peer.AddrInfo{ID: newPID}, []byte("has"), metadata.Default.New(metadata.Bitswap{}))
 	require.NoError(t, err)
-	ad, _ = subject.GetAdv(ctx, adId)
+	ad, err = subject.GetAdv(ctx, adId)
+	require.NoError(t, err)
 	require.Equal(t, existingRoot, ad.PreviousID.(cidlink.Link).Cid)
-
-	// try deleting record of the existing provider
-	_, err = subject.NotifyRemove(ctx, pID, []byte("star"))
-	require.NoError(t, err)
-
-	// try publishing for new provider
-	newPID, _, _ := random.Identity()
-	_, err = subject.NotifyPut(ctx, &peer.AddrInfo{ID: newPID}, []byte("has"), metadata.Default.New(metadata.Bitswap{}))
-	require.NoError(t, err)
-
+	requireSigner(t, subject, adId, newPID)
 }
 
 func TestEngine_RegenrateEntryChunksFromOldDatastore(t *testing.T) {
@@ -703,7 +788,10 @@ func TestEngine_RegenrateEntryChunksFromOldDatastore(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	t.Cleanup(cancel)
-	subject, err := engine.New(engine.WithDatastore(ds), engine.WithProvider(peer.AddrInfo{ID: pID, Addrs: []multiaddr.Multiaddr{ma1, ma2, ma3}}))
+	// The provider's key is not available, and this test only reads the
+	// datastore, so the engine signs with its own key.
+	subject, err := engine.New(engine.WithDatastore(ds), engine.WithProvider(peer.AddrInfo{ID: pID, Addrs: []multiaddr.Multiaddr{ma1, ma2, ma3}}),
+		engine.WithUnsafeSignWithPublisherKey(true))
 	require.NoError(t, err)
 	err = subject.Start(ctx)
 	require.NoError(t, err)
