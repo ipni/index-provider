@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"testing"
 
 	"github.com/ipfs/go-cid"
@@ -33,7 +34,10 @@ import (
 type testEnv struct {
 	sourceHost host.Host
 	source     *engine.Engine
-	sourceMhs  map[string][]multihash.Multihash
+	// sourceMhs holds the multihashes the source's lister lists, by context
+	// ID. The source reads it from its own goroutines.
+	sourceMhs     map[string][]multihash.Multihash
+	sourceMhsLock sync.Mutex
 
 	mirror            *mirror.Mirror
 	mirrorHost        host.Host
@@ -41,6 +45,30 @@ type testEnv struct {
 	mirrorSyncLs      ipld.LinkSystem
 	mirrorSyncer      *ipnisync.Syncer
 	mirrorSyncLsStore *memstore.Store
+	// mirrorKeyIDs holds the IDs of the providers whose keys the mirror has.
+	mirrorKeyIDs map[peer.ID]struct{}
+}
+
+// mirrorProviderKeys returns the mirror option that gives it the keys, and
+// records their provider IDs.
+func (te *testEnv) mirrorProviderKeys(keys ...p2pcrypto.PrivKey) mirror.Option {
+	if te.mirrorKeyIDs == nil {
+		te.mirrorKeyIDs = make(map[peer.ID]struct{}, len(keys))
+	}
+	for _, key := range keys {
+		id, err := peer.IDFromPrivateKey(key)
+		if err != nil {
+			panic(err)
+		}
+		te.mirrorKeyIDs[id] = struct{}{}
+	}
+	return mirror.WithProviderKeys(keys...)
+}
+
+// sourceKey returns the private key of the source, which signs the ads of its
+// own provider.
+func (te *testEnv) sourceKey() p2pcrypto.PrivKey {
+	return te.sourceHost.Peerstore().PrivKey(te.sourceHost.ID())
 }
 
 func (te *testEnv) startMirror(t *testing.T, ctx context.Context, opts ...mirror.Option) {
@@ -91,7 +119,7 @@ func (te *testEnv) startSource(t *testing.T, ctx context.Context, opts ...engine
 }
 
 func (te *testEnv) putAdOnSource(t *testing.T, ctx context.Context, ctxID []byte, mhs []multihash.Multihash, md metadata.Metadata) cid.Cid {
-	te.sourceMhs[string(ctxID)] = mhs
+	te.setSourceMultihashes(ctxID, mhs)
 	adCid, err := te.source.NotifyPut(ctx, nil, ctxID, md)
 	require.NoError(t, err)
 	return adCid
@@ -103,8 +131,27 @@ func (te *testEnv) removeAdOnSource(t *testing.T, ctx context.Context, ctxID []b
 	return adCid
 }
 
+// setSourceMultihashes sets the multihashes the source's lister lists for the
+// context ID. With none, the lister fails for it.
+func (te *testEnv) setSourceMultihashes(ctxID []byte, mhs []multihash.Multihash) {
+	te.sourceMhsLock.Lock()
+	defer te.sourceMhsLock.Unlock()
+	if mhs == nil {
+		delete(te.sourceMhs, string(ctxID))
+		return
+	}
+	te.sourceMhs[string(ctxID)] = mhs
+}
+
+func (te *testEnv) sourceMultihashes(ctxID []byte) ([]multihash.Multihash, bool) {
+	te.sourceMhsLock.Lock()
+	defer te.sourceMhsLock.Unlock()
+	mhs, ok := te.sourceMhs[string(ctxID)]
+	return mhs, ok
+}
+
 func (te *testEnv) listMultihashes(_ context.Context, p peer.ID, contextID []byte) (provider.MultihashIterator, error) {
-	mhs, ok := te.sourceMhs[string(contextID)]
+	mhs, ok := te.sourceMultihashes(contextID)
 	if !ok {
 		return nil, fmt.Errorf("no multihashes found for context ID: %s", string(contextID))
 	}
@@ -138,16 +185,21 @@ func (te *testEnv) requireAdMirrored(t *testing.T, ctx context.Context, original
 
 	gotSigner, err := mirrored.VerifySignature()
 	require.NoError(t, err)
+	origSigner, err := original.VerifySignature()
+	require.NoError(t, err)
 
-	// In the test environment the signer of ad is either the source or the mirror depending on
-	// the mirroring options or weather the PreviousID or Entries link is changed in comparison with
-	// the original ad.
-	// Assert one or the other accordingly.
-	var wantSigner peer.ID
+	// An unchanged ad keeps its original signature. A changed one is signed
+	// again: by its provider when the mirror has the provider's key and the
+	// provider signed the original, and otherwise by the mirror (unsafe mode).
+	wantSigner := origSigner
 	if te.mirror.AlwaysReSignAds() || original.Entries != mirrored.Entries || original.PreviousID != mirrored.PreviousID {
-		wantSigner = te.mirrorHost.ID()
-	} else {
-		wantSigner = te.sourceHost.ID()
+		provID, err := peer.Decode(original.Provider)
+		require.NoError(t, err)
+		if _, ok := te.mirrorKeyIDs[provID]; ok && origSigner == provID {
+			wantSigner = provID
+		} else {
+			wantSigner = te.mirrorHost.ID()
+		}
 	}
 	require.Equal(t, wantSigner, gotSigner)
 
@@ -176,7 +228,7 @@ func (te *testEnv) requireEntriesMirrored(t *testing.T, ctx context.Context, con
 		return
 	}
 
-	wantMhs := te.sourceMhs[string(contextID)]
+	wantMhs, _ := te.sourceMultihashes(contextID)
 
 	var mirroredMhIter provider.MultihashIterator
 	switch te.mirror.EntriesRemapPrototype() {

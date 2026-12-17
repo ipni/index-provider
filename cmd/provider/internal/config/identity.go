@@ -95,17 +95,12 @@ func generateAndSavePrivKey(out io.Writer, filePath string) ([]byte, error) {
 		return nil, err
 	}
 
-	f, err := os.Create(filePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
 	pkb, err := base64.StdEncoding.DecodeString(identity.PrivKey)
 	if err != nil {
 		return nil, err
 	}
-
-	_, err = f.Write(pkb)
-	return pkb, err
+	if err = writePrivateFile(filePath, pkb); err != nil {
+		return nil, err
+	}
+	return pkb, nil
 }

@@ -27,6 +27,7 @@ import (
 	droutingserver "github.com/ipni/index-provider/server/delegatedrouting/server"
 	"github.com/ipni/index-provider/supplier"
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/gologshim"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/urfave/cli/v2"
@@ -160,6 +161,21 @@ func daemonCommand(cctx *cli.Context) error {
 		return err
 	}
 
+	// Delegated routing publishes advertisements for the IPFS node, signed
+	// by the node's key.
+	providerKey, acceptedProvider, unsafeSign, err := cfg.DelegatedRouting.SigningKey(peerID)
+	if err != nil {
+		return err
+	}
+	var providerKeys []crypto.PrivKey
+	if providerKey != nil {
+		providerKeys = append(providerKeys, providerKey)
+	}
+	if unsafeSign {
+		log.Warnw("DelegatedRouting.UnsafeSignWithPublisherKey is set: the IPFS node's advertisements are signed with this index-provider's key. "+
+			"Indexers reject them unless explicitly configured to accept them; set DelegatedRouting.ProviderKey instead.", "publisher", peerID)
+	}
+
 	// Starting provider core
 	eng, err := engine.New(
 		engine.WithDatastore(ds),
@@ -174,6 +190,8 @@ func daemonCommand(cctx *cli.Context) error {
 		engine.WithPubsubAnnounce(!cfg.DirectAnnounce.NoPubsubAnnounce),
 		engine.WithSyncPolicy(syncPolicy),
 		engine.WithRetrievalAddrs(cfg.ProviderServer.RetrievalMultiaddrs...),
+		engine.WithProviderKeys(providerKeys...),
+		engine.WithUnsafeSignWithPublisherKey(unsafeSign),
 	)
 	if err != nil {
 		return err
@@ -246,6 +264,19 @@ func daemonCommand(cctx *cli.Context) error {
 			return err
 		}
 
+		droutingOpts := []droutingserver.Option{
+			droutingserver.WithListenAddr(droutingAddr),
+			droutingserver.WithReadTimeout(time.Duration(cfg.DelegatedRouting.ReadTimeout)),
+			droutingserver.WithWriteTimeout(time.Duration(cfg.DelegatedRouting.WriteTimeout)),
+			droutingserver.WithAdFlushFrequency(time.Duration(cfg.DelegatedRouting.AdFlushFrequency)),
+		}
+		if acceptedProvider != "" {
+			// This index-provider can sign only for acceptedProvider. Without
+			// ProviderID, the IPFS node's peer ID is known only from its
+			// provide requests, which show whether it is acceptedProvider.
+			log.Infow("Delegated routing accepts provide requests only for the provider it has the key of", "provider", acceptedProvider)
+			droutingOpts = append(droutingOpts, droutingserver.WithAcceptedProvider(acceptedProvider))
+		}
 		droutingSrv, err = droutingserver.New(
 			time.Duration(cfg.DelegatedRouting.CidTtl),
 			cfg.DelegatedRouting.ChunkSize,
@@ -255,10 +286,7 @@ func daemonCommand(cctx *cli.Context) error {
 			cfg.DelegatedRouting.Addrs,
 			eng,
 			ds,
-			droutingserver.WithListenAddr(droutingAddr),
-			droutingserver.WithReadTimeout(time.Duration(cfg.DelegatedRouting.ReadTimeout)),
-			droutingserver.WithWriteTimeout(time.Duration(cfg.DelegatedRouting.WriteTimeout)),
-			droutingserver.WithAdFlushFrequency(time.Duration(cfg.DelegatedRouting.AdFlushFrequency)),
+			droutingOpts...,
 		)
 
 		if err != nil {

@@ -36,8 +36,20 @@ func (m *Mirror) getLatestOriginalAdCid(ctx context.Context) (cid.Cid, error) {
 	return c, nil
 }
 
-func (m *Mirror) setLatestOriginalAdCid(ctx context.Context, c cid.Cid) error {
-	return m.ds.Put(ctx, latestOriginalAdCidKey, c.Bytes())
+// setLatestAdCids stores the latest original ad and its mirrored copy
+// together, so that the mirror never resumes from one without the other.
+func (m *Mirror) setLatestAdCids(ctx context.Context, original, mirrored cid.Cid) error {
+	b, err := m.ds.Batch(ctx)
+	if err != nil {
+		return err
+	}
+	if err = b.Put(ctx, latestOriginalAdCidKey, original.Bytes()); err != nil {
+		return err
+	}
+	if err = b.Put(ctx, latestMirroredAdCidKey, mirrored.Bytes()); err != nil {
+		return err
+	}
+	return b.Commit(ctx)
 }
 
 func (m *Mirror) getLatestMirroredAdCid(ctx context.Context) (cid.Cid, error) {
@@ -53,10 +65,6 @@ func (m *Mirror) getLatestMirroredAdCid(ctx context.Context) (cid.Cid, error) {
 		return cid.Undef, err
 	}
 	return c, nil
-}
-
-func (m *Mirror) setLatestMirroredAdCid(ctx context.Context, c cid.Cid) error {
-	return m.ds.Put(ctx, latestMirroredAdCidKey, c.Bytes())
 }
 
 func (m *Mirror) loadAd(ctx context.Context, c cid.Cid) (*stischema.Advertisement, error) {

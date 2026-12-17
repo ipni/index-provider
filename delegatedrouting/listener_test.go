@@ -15,9 +15,11 @@ import (
 	"github.com/ipfs/boxo/routing/http/server"
 	"github.com/ipfs/go-cid"
 	"github.com/ipfs/go-datastore"
+	dssync "github.com/ipfs/go-datastore/sync"
 	"github.com/ipfs/go-test/random"
 	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
 	"github.com/ipni/go-libipni/metadata"
+	provider "github.com/ipni/index-provider"
 	drouting "github.com/ipni/index-provider/delegatedrouting"
 	"github.com/ipni/index-provider/engine"
 	mock_provider "github.com/ipni/index-provider/mock"
@@ -111,6 +113,190 @@ func TestRetryWithBackOffStopsRetryingOnSuccess(t *testing.T) {
 	require.Nil(t, err)
 }
 
+func TestRetryWithBackOffStopsOnPermanentError(t *testing.T) {
+	start := time.Now()
+	attempts := 0
+	err := drouting.RetryWithBackoff(func() error {
+		attempts++
+		return fmt.Errorf("wrapped: %w", provider.ErrNoProviderKey)
+	}, time.Second, 3)
+
+	require.Equal(t, 1, attempts)
+	require.Less(t, time.Since(start), time.Second)
+	require.ErrorIs(t, err, provider.ErrNoProviderKey)
+}
+
+// Without the provider's key, the engine cannot publish the provider's ads.
+// That cannot change by retrying, so the listener does not retry.
+func TestProvideWithoutProviderKeyDoesNotRetry(t *testing.T) {
+	h, err := libp2p.New()
+	require.NoError(t, err)
+	pID, priv, _ := random.Identity()
+	ctx := context.Background()
+
+	// The engine is not given the provider's key.
+	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	require.NoError(t, err)
+	require.NoError(t, engine.Start(ctx))
+	defer engine.Shutdown()
+
+	ip, err := drouting.New(ctx, engine, time.Hour, 2, 1000, "", nil, datastore.NewMapDatastore(), testNonceGen)
+	require.NoError(t, err)
+	client, server := createClientAndServer(t, ip, newAddrInfo(t, pID), priv)
+	defer server.Close()
+
+	// Two CIDs fill a chunk, and the third makes the listener publish it.
+	// Retrying would take 5s and 10s more.
+	start := time.Now()
+	provideMany(t, client, ctx, []cid.Cid{newCid("test1"), newCid("test2"), newCid("test3")})
+	require.Less(t, time.Since(start), 5*time.Second)
+
+	c, _, err := engine.GetLatestAdv(ctx)
+	require.NoError(t, err)
+	require.Equal(t, cid.Undef, c, "no advertisement can be published without the provider's key")
+}
+
+// With WithAcceptedProvider, the listener accepts provide requests only for that
+// provider, and rejects the others when they arrive rather than failing to
+// publish their advertisements later. The advertisements carry the addresses
+// from the provide requests, as without the option.
+func TestProvideOnlyForAcceptedProvider(t *testing.T) {
+	nodeID, nodeKey, _ := random.Identity()
+
+	for _, tt := range []struct {
+		name string
+		// sharedIdentity runs the engine with the node's identity; otherwise
+		// the engine has its own identity, and is given the node's key.
+		sharedIdentity bool
+	}{
+		{name: "shared identity", sharedIdentity: true},
+		{name: "provider key"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			engOpts := []engine.Option{engine.WithPublisherKind(engine.Libp2pPublisher)}
+			if tt.sharedIdentity {
+				h, err := libp2p.New(libp2p.Identity(nodeKey))
+				require.NoError(t, err)
+				engOpts = append(engOpts, engine.WithHost(h))
+			} else {
+				h, err := libp2p.New()
+				require.NoError(t, err)
+				engOpts = append(engOpts, engine.WithHost(h), engine.WithProviderKeys(nodeKey))
+			}
+			eng, err := engine.New(engOpts...)
+			require.NoError(t, err)
+			require.NoError(t, eng.Start(ctx))
+			defer eng.Shutdown()
+
+			ip, err := drouting.New(ctx, eng, time.Hour, 2, 1000, "", nil, datastore.NewMapDatastore(), testNonceGen,
+				drouting.WithAcceptedProvider(nodeID))
+			require.NoError(t, err)
+
+			otherID, otherKey, _ := random.Identity()
+			otherClient, otherServer := createClientAndServer(t, ip, newAddrInfo(t, otherID), otherKey)
+			defer otherServer.Close()
+			_, err = otherClient.ProvideBitswap(ctx, []cid.Cid{newCid("test1")}, time.Hour)
+			require.ErrorContains(t, err, "isn't allowed")
+
+			nodeInfo := newAddrInfo(t, nodeID)
+			nodeClient, nodeServer := createClientAndServer(t, ip, nodeInfo, nodeKey)
+			defer nodeServer.Close()
+			// Two CIDs fill a chunk, and the third makes the listener publish it.
+			provideMany(t, nodeClient, ctx, []cid.Cid{newCid("test1"), newCid("test2"), newCid("test3")})
+
+			c, ad, err := eng.GetLatestAdv(ctx)
+			require.NoError(t, err)
+			require.NotEqual(t, cid.Undef, c)
+			require.Equal(t, nodeID.String(), ad.Provider)
+			require.Equal(t, []string{nodeInfo.Addrs[0].String()}, ad.Addresses)
+			signer, err := ad.VerifySignature()
+			require.NoError(t, err)
+			require.Equal(t, nodeID, signer)
+		})
+	}
+}
+
+// An existing setup with a separate identity signed the node's advertisements
+// with the publisher's key. Upgrading it by adding the node's key, with the
+// same identity and datastores, continues the same chain: new advertisements,
+// including removals of content advertised before, are signed by the node and
+// link to the old head.
+func TestUpgradeToProviderKeyContinuesChain(t *testing.T) {
+	ttl := time.Second
+	ctx := context.Background()
+	_, pubKey, _ := random.Identity()
+	nodeID, nodeKey, _ := random.Identity()
+	pubID, err := peer.IDFromPrivateKey(pubKey)
+	require.NoError(t, err)
+	engDs := dssync.MutexWrap(datastore.NewMapDatastore())
+	listenerDs := dssync.MutexWrap(datastore.NewMapDatastore())
+	cid1, cid2, cid3 := newCid("test1"), newCid("test2"), newCid("test3")
+
+	start := func(engOpts []engine.Option, listenerOpts ...drouting.Option) (*engine.Engine, *drouting.Listener, contentrouter.Client, func()) {
+		h, err := libp2p.New(libp2p.Identity(pubKey))
+		require.NoError(t, err)
+		engOpts = append(engOpts, engine.WithHost(h), engine.WithDatastore(engDs), engine.WithPublisherKind(engine.Libp2pPublisher))
+		eng, err := engine.New(engOpts...)
+		require.NoError(t, err)
+		require.NoError(t, eng.Start(ctx))
+		l, err := drouting.New(ctx, eng, ttl, 2, 1000, "", nil, listenerDs, testNonceGen, listenerOpts...)
+		require.NoError(t, err)
+		client, server := createClientAndServer(t, l, newAddrInfo(t, nodeID), nodeKey)
+		return eng, l, client, func() {
+			server.Close()
+			l.Shutdown()
+			require.NoError(t, eng.Shutdown())
+			require.NoError(t, h.Close())
+		}
+	}
+
+	// Before the upgrade: the node's advertisements are signed by the
+	// publisher, as index-provider did before v0.17.0.
+	eng, _, client, stop := start([]engine.Option{engine.WithUnsafeSignWithPublisherKey(true)})
+	// Two CIDs fill a chunk, and the third makes the listener publish it.
+	provideMany(t, client, ctx, []cid.Cid{cid1, cid2, cid3})
+	oldHead, oldAd, err := eng.GetLatestAdv(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, cid.Undef, oldHead)
+	signer, err := oldAd.VerifySignature()
+	require.NoError(t, err)
+	require.Equal(t, pubID, signer)
+	require.Equal(t, nodeID.String(), oldAd.Provider)
+	stop()
+
+	// After the upgrade: the same identity and datastores, with the node's key.
+	eng, _, client, stop = start([]engine.Option{engine.WithProviderKeys(nodeKey)}, drouting.WithAcceptedProvider(nodeID))
+	defer stop()
+	// Once the old CIDs expire, providing one of them again removes the old
+	// chunk and advertises the CID again.
+	time.Sleep(ttl)
+	provide(t, client, ctx, cid1)
+
+	// Walk back from the new head to the old one. Every new advertisement is
+	// signed by the node, and one of them removes the old chunk.
+	head, ad, err := eng.GetLatestAdv(ctx)
+	require.NoError(t, err)
+	var newAds int
+	var removed bool
+	for head != oldHead {
+		signer, err := ad.VerifySignature()
+		require.NoError(t, err)
+		require.Equal(t, nodeID, signer)
+		require.Equal(t, nodeID.String(), ad.Provider)
+		if ad.IsRm && string(ad.ContextID) == string(oldAd.ContextID) {
+			removed = true
+		}
+		newAds++
+		require.NotNil(t, ad.PreviousID, "the new advertisements must link to the old chain")
+		head = ad.PreviousID.(cidlink.Link).Cid
+		ad, err = eng.GetAdv(ctx, head)
+		require.NoError(t, err)
+	}
+	require.NotZero(t, newAds)
+	require.True(t, removed, "the old chunk must be removed by an advertisement signed by the node")
+}
+
 func TestProvideRoundtrip(t *testing.T) {
 	ttl := 24 * time.Hour
 	chunkSize := 2
@@ -122,7 +308,11 @@ func TestProvideRoundtrip(t *testing.T) {
 
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()
@@ -181,7 +371,11 @@ func TestProvideRoundtripWithRemove(t *testing.T) {
 	pID, priv, _ := random.Identity()
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()
@@ -1178,7 +1372,11 @@ func TestShouldSplitSnapshotIntoMultipleChunksAndReadThemBack(t *testing.T) {
 	pID, priv, _ := random.Identity()
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()
@@ -1243,7 +1441,11 @@ func TestShouldCleanUpOldSnapshotChunksAfterStoringNewOnes(t *testing.T) {
 	pID, priv, _ := random.Identity()
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()
@@ -1290,7 +1492,11 @@ func TestShouldRecogniseLegacySnapshot(t *testing.T) {
 	pID, priv, _ := random.Identity()
 	ctx := context.Background()
 
-	engine, err := engine.New(engine.WithHost(h), engine.WithPublisherKind(engine.Libp2pPublisher))
+	engine, err := engine.New(
+		engine.WithHost(h),
+		engine.WithPublisherKind(engine.Libp2pPublisher),
+		engine.WithProviderKeys(priv),
+	)
 	require.NoError(t, err)
 	err = engine.Start(ctx)
 	defer engine.Shutdown()

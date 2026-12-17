@@ -7,6 +7,7 @@ import (
 var Mirror struct {
 	SyncDuration    metric.Int64Histogram
 	ProcessDuration metric.Int64Histogram
+	StuckDuration   metric.Int64Gauge
 }
 
 func init() {
@@ -22,6 +23,13 @@ func init() {
 		"index-provider/mirror/sync_duration",
 		metric.WithUnit("ms"),
 		metric.WithDescription("The time taken to sync content in milliseconds"),
+	); err != nil {
+		panic(err)
+	}
+	if Mirror.StuckDuration, err = meter.Int64Gauge(
+		"index-provider/mirror/stuck_duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("How long the mirror has been stopped at an ad it fails to mirror, in seconds; 0 when it is not stopped"),
 	); err != nil {
 		panic(err)
 	}

@@ -35,6 +35,8 @@ var Mirror struct {
 		topic                       *cli.StringFlag
 		skipRemapOnEntriesTypeMatch *cli.BoolFlag
 		alwaysReSignAds             *cli.BoolFlag
+		providerKeyPaths            *cli.StringSliceFlag
+		unsafeSignWithPublisherKey  *cli.BoolFlag
 		metricsListenAddr           *cli.StringFlag
 	}
 
@@ -85,14 +87,16 @@ func init() {
 		DefaultText: "No limit",
 	}
 	Mirror.flags.remapWithEntryChunkSize = &cli.UintFlag{
-		Name:        "remapWithEntryChunkSize",
-		Usage:       "Remaps the advertisement entries to EntryChunk chain with the specified chunk size",
+		Name: "remapWithEntryChunkSize",
+		Usage: "Remaps the advertisement entries to EntryChunk chain with the specified chunk size. " +
+			"Needs providerKeyPath, or the unsafe unsafeSignWithPublisherKey.",
 		DefaultText: "No remapping of entries",
 	}
 	Mirror.flags.remapWithHamtHashFunc = &cli.StringFlag{
 		Name: "remapWithHamtHashFunc",
 		Usage: "Remaps the advertisement entries to HAMT using the given hash function. " +
-			"Only `identity`, `sha2-256` and `murmur3-x64-64` are accepted.",
+			"Only `identity`, `sha2-256` and `murmur3-x64-64` are accepted. " +
+			"Needs providerKeyPath, or the unsafe unsafeSignWithPublisherKey.",
 		DefaultText: "No remapping of entries",
 	}
 	Mirror.flags.remapWithHamtBitWidth = &cli.UintFlag{
@@ -116,9 +120,22 @@ func init() {
 		DefaultText: "No remapping of entries",
 	}
 	Mirror.flags.alwaysReSignAds = &cli.BoolFlag{
-		Name:        "alwaysReSignAds",
-		Usage:       "Whether to always re-sign advertisements with the mirror's identity.",
-		DefaultText: "Ads are only re-singed if changed by the mirror.",
+		Name: "alwaysReSignAds",
+		Usage: "Whether to always re-sign advertisements, with the key of their provider given with providerKeyPath, " +
+			"or the mirror's own identity with the unsafe unsafeSignWithPublisherKey.",
+		DefaultText: "Ads are only re-signed if changed by the mirror.",
+	}
+	Mirror.flags.providerKeyPaths = &cli.StringSliceFlag{
+		Name: "providerKeyPath",
+		Usage: "The path to a file containing the marshalled libp2p private key of a provider whose advertisements the mirror may change. " +
+			"The mirror signs a changed advertisement again with the key of its provider; it is needed to remap entries or re-sign advertisements. " +
+			"Repeat it for several providers; a path must not contain a comma.",
+	}
+	Mirror.flags.unsafeSignWithPublisherKey = &cli.BoolFlag{
+		Name: "unsafeSignWithPublisherKey",
+		Usage: "UNSAFE: copy advertisements not signed by their provider, and sign the advertisements the mirror changes, for providers without a key, " +
+			"with the mirror's own identity, as older versions did. This does not conform to the IPNI specification, and indexers reject such " +
+			"advertisements unless they are explicitly configured to accept them.",
 	}
 	Mirror.flags.metricsListenAddr = &cli.StringFlag{
 		Name:  "metricsListenAddr",
@@ -144,6 +161,8 @@ func init() {
 			Mirror.flags.topic,
 			Mirror.flags.skipRemapOnEntriesTypeMatch,
 			Mirror.flags.alwaysReSignAds,
+			Mirror.flags.providerKeyPaths,
+			Mirror.flags.unsafeSignWithPublisherKey,
 			Mirror.flags.metricsListenAddr,
 		},
 		Before: beforeMirror,
@@ -163,12 +182,7 @@ func beforeMirror(cctx *cli.Context) error {
 	var hostOpts []libp2p.Option
 	var pk crypto.PrivKey
 	if cctx.IsSet(Mirror.flags.identityPath.Name) {
-		pkPath := Mirror.flags.identityPath.Get(cctx)
-		pkBytes, err := os.ReadFile(pkPath)
-		if err != nil {
-			return err
-		}
-		pk, err = crypto.UnmarshalPrivateKey(pkBytes)
+		pk, err = readPrivateKey(Mirror.flags.identityPath.Get(cctx))
 		if err != nil {
 			return err
 		}
@@ -241,7 +255,31 @@ func beforeMirror(cctx *cli.Context) error {
 		r := Mirror.flags.alwaysReSignAds.Get(cctx)
 		Mirror.options = append(Mirror.options, mirror.WithAlwaysReSignAds(r))
 	}
+	if cctx.IsSet(Mirror.flags.providerKeyPaths.Name) {
+		var keys []crypto.PrivKey
+		for _, path := range Mirror.flags.providerKeyPaths.Get(cctx) {
+			key, err := readPrivateKey(path)
+			if err != nil {
+				return fmt.Errorf("cannot read provider key: %w", err)
+			}
+			keys = append(keys, key)
+		}
+		Mirror.options = append(Mirror.options, mirror.WithProviderKeys(keys...))
+	}
+	if cctx.IsSet(Mirror.flags.unsafeSignWithPublisherKey.Name) {
+		u := Mirror.flags.unsafeSignWithPublisherKey.Get(cctx)
+		Mirror.options = append(Mirror.options, mirror.WithUnsafeSignWithPublisherKey(u))
+	}
 	return nil
+}
+
+// readPrivateKey reads a marshalled libp2p private key from the file at path.
+func readPrivateKey(path string) (crypto.PrivKey, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return crypto.UnmarshalPrivateKey(b)
 }
 
 func doMirror(cctx *cli.Context) error {
@@ -254,6 +292,10 @@ func doMirror(cctx *cli.Context) error {
 	}
 
 	m, err := mirror.New(cctx.Context, *Mirror.source, Mirror.options...)
+	if errors.Is(err, mirror.ErrChangesAd) {
+		return fmt.Errorf("%w: remapping entries and re-signing advertisements need the providers' keys, given with --%s, or --%s",
+			err, Mirror.flags.providerKeyPaths.Name, Mirror.flags.unsafeSignWithPublisherKey.Name)
+	}
 	if err != nil {
 		return err
 	}

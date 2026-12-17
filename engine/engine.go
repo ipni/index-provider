@@ -25,6 +25,7 @@ import (
 	"github.com/ipni/go-libipni/metadata"
 	provider "github.com/ipni/index-provider"
 	"github.com/ipni/index-provider/engine/chunker"
+	"github.com/ipni/index-provider/internal/adsig"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 )
@@ -73,9 +74,12 @@ var _ provider.Interface = (*Engine)(nil)
 //
 //   - https://github.com/ipni/go-libipni/tree/main/dagsync
 //
-// Published advertisements are signed using the given private key. The
-// retAddrs corresponds to the endpoints at which the data block associated to
-// the advertised multihashes can be retrieved. If no retAddrs are specified,
+// Each published advertisement is signed by the private key of its
+// provider: the engine's own key, or a key given with WithProviderKeys. The
+// engine does not publish an advertisement for a provider whose key it does
+// not have, unless WithUnsafeSignWithPublisherKey is set. The retAddrs
+// corresponds to the endpoints at which the data block associated to the
+// advertised multihashes can be retrieved. If no retAddrs are specified,
 // then use the listen addresses of the given libp2p host.
 //
 // The engine also provides the ability to generate advertisements via
@@ -148,7 +152,7 @@ func (e *Engine) newPublisher(httpListenAddr, httpPath string) (dagsync.Publishe
 		log.Info("Remote announcements disabled; all advertisements will only be stored locally.")
 		return nil, nil
 	case HttpPublisher:
-		httpPub, err := ipnisync.NewPublisher(e.lsys, e.key,
+		httpPub, err := ipnisync.NewPublisher(e.lsys, e.publisherKey,
 			ipnisync.WithHTTPListenAddrs(httpListenAddr),
 			ipnisync.WithHeadTopic(e.pubTopicName),
 			ipnisync.WithHandlerPath(httpPath),
@@ -162,7 +166,7 @@ func (e *Engine) newPublisher(httpListenAddr, httpPath string) (dagsync.Publishe
 		}
 		return httpPub, nil
 	case Libp2pPublisher:
-		libp2pPub, err := ipnisync.NewPublisher(e.lsys, e.key,
+		libp2pPub, err := ipnisync.NewPublisher(e.lsys, e.publisherKey,
 			ipnisync.WithStreamHost(e.h),
 			ipnisync.WithHandlerPath(httpPath),
 			ipnisync.WithHeadTopic(e.pubTopicName))
@@ -175,7 +179,7 @@ func (e *Engine) newPublisher(httpListenAddr, httpPath string) (dagsync.Publishe
 		}
 		return libp2pPub, nil
 	case Libp2pHttpPublisher:
-		libp2phttpPub, err := ipnisync.NewPublisher(e.lsys, e.key,
+		libp2phttpPub, err := ipnisync.NewPublisher(e.lsys, e.publisherKey,
 			ipnisync.WithStreamHost(e.h),
 			ipnisync.WithHTTPListenAddrs(httpListenAddr),
 			ipnisync.WithHeadTopic(e.pubTopicName),
@@ -202,7 +206,7 @@ func (e *Engine) createSenders(announceURLs []*url.URL, pubsubOK bool, extraGoss
 	// If there are announce URLs, then creage an announce sender to send
 	// direct HTTP announce messages to these URLs.
 	if len(announceURLs) != 0 {
-		id, err := peer.IDFromPrivateKey(e.key)
+		id, err := peer.IDFromPrivateKey(e.publisherKey)
 		if err != nil {
 			return nil, fmt.Errorf("cannot get peer ID from private key: %w", err)
 		}
@@ -257,7 +261,12 @@ func (e *Engine) announce(ctx context.Context, c cid.Cid) {
 }
 
 // PublishLocal stores the advertisement in the local link system and marks it
-// locally as the latest advertisement.
+// locally as the latest advertisement. The advertisement must be signed by the
+// key of its provider, and the record of each extended provider by the key of
+// that extended provider, or provider.ErrNotSignedByProvider is returned. The
+// record of the advertisement's own provider may be signed by the
+// advertisement's signer. With WithUnsafeSignWithPublisherKey, the engine's own
+// key is accepted too.
 //
 // The context is used for storing internal mapping information onto the
 // datastore.
@@ -265,6 +274,20 @@ func (e *Engine) announce(ctx context.Context, c cid.Cid) {
 // See: Engine.Publish.
 func (e *Engine) PublishLocal(ctx context.Context, adv schema.Advertisement) (cid.Cid, error) {
 	if err := adv.Validate(); err != nil {
+		return cid.Undef, err
+	}
+	signer, err := adv.VerifySignature()
+	if err != nil {
+		return cid.Undef, fmt.Errorf("invalid advertisement signature: %w", err)
+	}
+	provID, err := peer.Decode(adv.Provider)
+	if err != nil {
+		return cid.Undef, fmt.Errorf("invalid advertisement provider: %w", err)
+	}
+	if !e.signerAllowed(signer, provID) {
+		return cid.Undef, fmt.Errorf("%w: provider %s, signer %s", provider.ErrNotSignedByProvider, adv.Provider, signer)
+	}
+	if err = adsig.CheckExtendedProviders(&adv, signer, e.signerAllowed); err != nil {
 		return cid.Undef, err
 	}
 
@@ -412,7 +435,8 @@ func (e *Engine) RegisterMultihashLister(mhl provider.MultihashLister) {
 // up the list of multihashes associated to a context ID.
 //
 // Note that prior to calling this function a provider.MultihashLister must be
-// registered.
+// registered. The engine must have the provider's private key, or
+// provider.ErrNoProviderKey is returned.
 //
 // See: Engine.RegisterMultihashLister, Engine.Publish.
 func (e *Engine) NotifyPut(ctx context.Context, provider *peer.AddrInfo, contextID []byte, md metadata.Metadata) (cid.Cid, error) {
@@ -431,7 +455,8 @@ func (e *Engine) NotifyPut(ctx context.Context, provider *peer.AddrInfo, context
 // associated to the given contextID is no longer available by this provider.
 //
 // Note that prior to calling this function a provider.MultihashLister must be
-// registered.
+// registered. The engine must have the provider's private key, or
+// provider.ErrNoProviderKey is returned.
 //
 // See: Engine.RegisterMultihashLister, Engine.Publish.
 func (e *Engine) NotifyRemove(ctx context.Context, provider peer.ID, contextID []byte) (cid.Cid, error) {
@@ -530,6 +555,12 @@ func (e *Engine) publishAdvForIndex(ctx context.Context, p peer.ID, addrs []mult
 	var cidsLnk cidlink.Link
 
 	log := log.With("providerID", p).With("contextID", base64.StdEncoding.EncodeToString(contextID))
+
+	// Check for the provider's key before changing any state.
+	key, err := e.providerKey(p)
+	if err != nil {
+		return cid.Undef, err
+	}
 
 	c, err := e.getKeyCidMap(ctx, p, contextID)
 	if err != nil {
@@ -662,8 +693,8 @@ func (e *Engine) publishAdvForIndex(ctx context.Context, p peer.ID, addrs []mult
 		adv.PreviousID = ipld.Link(cidlink.Link{Cid: prevAdvID})
 	}
 
-	// Sign the advertisement.
-	if err = adv.Sign(e.key); err != nil {
+	// Sign the advertisement with the key of its provider.
+	if err = adv.Sign(key); err != nil {
 		return cid.Undef, err
 	}
 	return e.Publish(ctx, adv)

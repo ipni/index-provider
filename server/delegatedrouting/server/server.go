@@ -51,7 +51,8 @@ func New(cidTtl time.Duration,
 		ds,
 		nil,
 		drouting.WithPageSize(pageSize),
-		drouting.WithAdFlushFrequency(opts.adFlushFrequency))
+		drouting.WithAdFlushFrequency(opts.adFlushFrequency),
+		drouting.WithAcceptedProvider(opts.acceptedProvider))
 	if err != nil {
 		return nil, fmt.Errorf("delegated routing initialisation failed: %s", err)
 	}

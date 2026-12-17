@@ -77,9 +77,20 @@ When serving HTTP over libp2p, it is not necessary to specify a publisher HTTP l
 
 ### libp2p Stream Host
 
-The engine always has a libp2p stream host supplied to it with the `WithHost` option or created internally. This libp2p host is give to the engine's HTTP publisher. The private key associated with the libp2p host's Identity is given to the engine using the `WithPrivateKey` option, and is also given to the publisher. This allows advertisements to be signed.
+The engine always has a libp2p stream host supplied to it with the `WithHost` option or created internally. This libp2p host is give to the engine's HTTP publisher. The private key associated with the libp2p host's Identity is given to the engine using the `WithPublisherPrivateKey` option, and is also given to the publisher. This allows advertisements to be signed. An advertisement is signed by the key of its provider: advertisements for any provider other than the one of this key need that provider's key, given with `WithProviderKeys`.
 
 If using the command-line, the libp2p host Identity and private key are configured using the `Identiry.PeerID` and `Identity.PrivKey` configuration file items. The libp2p host's listen address is configured using the config file item `ProviderServer.ListenMultiaddr`.
+
+### Providers that serve content over HTTP(S)
+
+Clients that retrieve content over HTTP(S) do not check the provider's peer ID: the content is verified by its CIDs, and the server by TLS. The provider ID is then only the key that the provider's records are indexed under. So the simplest setup is to publish with the publisher's own ID as the provider ID: the engine then signs advertisements with its own key, and needs no other key.
+
+- With the engine: leave `WithProvider` unset, so the provider ID is the publisher's ID, or the host's ID with `WithHost`, and the engine signs with that ID's own key. Advertise an `/https` address with `WithRetrievalAddrs`, for example `/dns4/content.example.com/tcp/443/https`, and give `metadata.Default.New(&metadata.IpfsGatewayHttp{})` as the metadata to `NotifyPut`.
+- With the `provider` daemon: put the `/https` address in `ProviderServer.RetrievalMultiaddrs`, and import content with the HTTP gateway metadata, `provider import car --metadata oBIA` (the base64 of the `transport-ipfs-gateway-http` metadata: its multicodec and an empty payload).
+
+Use a provider ID other than the publisher's only when content is retrieved over libp2p (Bitswap, Graphsync): clients dial the provider by its peer ID, so it must be the ID of the host that serves the content. The engine then needs that provider's private key, given with `WithProviderKeys`. Delegated routing is such a case: its advertisements are for Bitswap retrieval from the IPFS node, so they are signed with the node's key, `DelegatedRouting.ProviderKey`.
+
+The advertisements of every provider are then published in the engine's chain, under the publisher's peer ID. Indexers accept this by default, but an indexer may accept a provider's chain only from the provider itself or from a publisher it allows for that provider. Publishing with the provider's own key as the publisher key avoids this: for delegated routing, run `index-provider` with the IPFS node's identity (see the [README](../README.md#configuring-kubo-to-advertise-content-onto-ipni-experimental)).
 
 ## Configure HTTP over libp2p and HTTP with `Libp2pHttpPublisher` publisher kind
 
@@ -103,6 +114,12 @@ Publishing with data-transfer/graphsync is legacy configuration, and is only sup
 - Configure the interface that the content-retrieval-server listens on and provider ID:
   - `WithProvider`
   - `"ProviderServer"."ListenMultiaddr"
+- Give the engine the private keys of providers other than its own key, to sign their advertisements:
+  - `WithProviderKeys`
+  - `"DelegatedRouting"."ProviderKey"`
+- Unsafe and not conformant with the IPNI specification; indexers reject such advertisements unless explicitly configured to accept them: sign advertisements for providers without a key with the publisher's key, as older versions did:
+  - `WithUnsafeSignWithPublisherKey`
+  - `"DelegatedRouting"."UnsafeSignWithPublisherKey"`
 - Send advertisement announcements to specific indexers via HTTP:
   - `WithDirectAnnounce`
   - `"DirectAnnounce"."URLs"`

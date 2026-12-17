@@ -32,6 +32,10 @@ type Interface interface {
 	// Publish appends adv to the locally stored advertisement chain, and
 	// publishes the new advertisement onto gossip pubsub.  The CID returned
 	// represents the ID of the advertisement appended to the chain.
+	//
+	// The advertisement must be signed by its provider, and the record of
+	// each extended provider by that extended provider, or
+	// ErrNotSignedByProvider is returned.
 	Publish(context.Context, schema.Advertisement) (cid.Cid, error)
 
 	// RegisterMultihashLister registers the hook that is used by the provider to look up
@@ -57,6 +61,9 @@ type Interface interface {
 	// If provider, contextID and metadata are the same as a previous call to
 	// NotifyPut, then ErrAlreadyAdvertised is returned.
 	//
+	// The advertisement is signed by its provider. If there is no private key
+	// of the provider, ErrNoProviderKey is returned.
+	//
 	// If provider is nil then the default configured provider will be assumed.
 	//
 	// This function returns the ID of the advertisement published.
@@ -70,6 +77,9 @@ type Interface interface {
 	// If not found ErrContextIDNotFound is returned.
 	//
 	// If providerID is empty then the default configured provider will be assumed.
+	//
+	// The advertisement is signed by its provider. If there is no private key
+	// of the provider, ErrNoProviderKey is returned.
 	//
 	// This function returns the ID of the advertisement published.
 	NotifyRemove(ctx context.Context, providerID peer.ID, contextID []byte) (cid.Cid, error)

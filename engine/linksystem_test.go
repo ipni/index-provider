@@ -106,14 +106,13 @@ func Test_EvictedCachedEntriesChainIsRegeneratedGracefully(t *testing.T) {
 
 	chunkSize := 2
 	cacheCap := 1
-	subject, err := engine.New(engine.WithEntriesCacheCapacity(cacheCap), engine.WithChainedEntries(chunkSize))
+	rnd := random.New()
+	otherProviderId, otherProviderKey, _ := rnd.Identity()
+	subject, err := engine.New(engine.WithEntriesCacheCapacity(cacheCap), engine.WithChainedEntries(chunkSize), engine.WithProviderKeys(otherProviderKey))
 	require.NoError(t, err)
 	err = subject.Start(ctx)
 	require.NoError(t, err)
 	defer subject.Shutdown()
-
-	rnd := random.New()
-	otherProviderId, _, _ := rnd.Identity()
 
 	ad1CtxID := []byte("first")
 	ad1MhCount := 12

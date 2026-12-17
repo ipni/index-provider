@@ -102,6 +102,7 @@ type Listener struct {
 	cidQueue               *cidQueue
 	lastSeenProviderInfo   *peer.AddrInfo
 	configuredProviderInfo *peer.AddrInfo
+	acceptedProvider       peer.ID
 	stats                  *statsReporter
 	lock                   sync.Mutex
 	adFlushFrequency       time.Duration
@@ -172,6 +173,7 @@ func New(ctx context.Context, engine provider.Interface,
 		dsWrapper:              newDSWrapper(namespace.Wrap(ds, datastore.NewKey(delegatedRoutingDSName)), options.SnapshotMaxChunkSize, options.PageSize),
 		lastSeenProviderInfo:   &peer.AddrInfo{},
 		configuredProviderInfo: nil,
+		acceptedProvider:       options.AcceptedProvider,
 		chunker:                newChunker(func() int { return chunkSize }, nonceGen),
 		cidQueue:               newCidQueue(),
 		adFlushFrequency:       options.AdFlushFrequency,
@@ -323,6 +325,13 @@ func (listener *Listener) ProvideBitswap(ctx context.Context, req *server.Bitswa
 	if listener.configuredProviderInfo != nil && listener.configuredProviderInfo.ID != pid {
 		log.Warnw("Skipping Provide request as its provider is different from the configured one.", "configured", listener.configuredProviderInfo.ID, "received", pid)
 		return 0, fmt.Errorf("provider %s isn't allowed", pid)
+	}
+
+	if listener.acceptedProvider != "" && listener.acceptedProvider != pid {
+		log.Errorw("Rejecting Provide request: there is no key to sign the provider's advertisements. "+
+			"Set DelegatedRouting.ProviderKey to the IPFS node's private key, or run index-provider with the node's identity.",
+			"provider", pid, "acceptedProvider", listener.acceptedProvider)
+		return 0, fmt.Errorf("provider %s isn't allowed: index-provider has no key to sign its advertisements, and can publish only for %s", pid, listener.acceptedProvider)
 	}
 
 	if len(listener.lastSeenProviderInfo.ID) > 0 && listener.lastSeenProviderInfo.ID != pid {
@@ -609,6 +618,10 @@ func (listener *Listener) flushWorker(ctx context.Context) {
 	}
 }
 
+// RetryWithBackoff calls f until it succeeds, up to times attempts, sleeping
+// between attempts for initialInterval, doubled after each one. An error that
+// matches provider.ErrPermanent is returned at once, without retrying:
+// retrying cannot fix it.
 func RetryWithBackoff(f func() error, initialInterval time.Duration, times int) error {
 	sleepTime := initialInterval
 	attempt := 0
@@ -616,6 +629,9 @@ func RetryWithBackoff(f func() error, initialInterval time.Duration, times int) 
 		err := f()
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, provider.ErrPermanent) {
+			return err
 		}
 		attempt++
 		if attempt == times {

@@ -21,9 +21,9 @@ func (e *Engine) Chunker() *chunker.CachedEntriesChunker {
 	return e.entriesChunker
 }
 
-// Key returns the engine's private key, exposed for testing purposes only.
-func (e *Engine) Key() crypto.PrivKey {
-	return e.key
+// PublisherKey returns the publisher's private key, exposed for testing purposes only.
+func (e *Engine) PublisherKey() crypto.PrivKey {
+	return e.publisherKey
 }
 
 // ProviderID returns the engine's default provider ID, exposed for testing purposes only.
