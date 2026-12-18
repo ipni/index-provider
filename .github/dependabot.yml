@@ -1,5 +1,7 @@
----
 version: 2
+# Minor and patch updates come grouped, one pull request per ecosystem.
+# Major updates come one pull request each, as they may need code changes.
+# Security updates come grouped and apart from the routine ones.
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -30,5 +32,16 @@ updates:
           - "patch"
       go-modules-security:
         applies-to: "security-updates"
+        patterns:
+          - "*"
+
+  # Base images in the Dockerfile. The golang image tag carries only the Go
+  # minor version; keep it in step with the toolchain line in go.mod.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      docker:
         patterns:
           - "*"
