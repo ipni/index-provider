@@ -19,6 +19,7 @@ import (
 	p2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multihash"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -387,19 +388,23 @@ func (te *testEnv) requireMirrorStaysAt(t *testing.T, ctx context.Context, ad ci
 		}
 		return nil
 	}
-	var err error
-	require.Eventually(t, func() bool {
-		err = mirroredAt()
-		return err == nil
-	}, testEventualTimeout, testCheckInterval, "err: %v", err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NoError(c, mirroredAt())
+	}, testEventualTimeout, testCheckInterval)
 	// The mirror checks the source every second.
-	require.Never(t, func() bool {
-		err = mirroredAt()
-		if err != nil {
-			t.Log(err)
-		}
-		return err != nil
-	}, 3*time.Second, testCheckInterval/2)
+	requireNoErrorOnTestGoroutine(t, 3*time.Second, testCheckInterval/2, mirroredAt)
+}
+
+// requireNoErrorOnTestGoroutine requires check to return no error each time
+// it is called, every interval, for duration d. It calls check on the test's
+// own goroutine. require.Never runs each check in a new goroutine and returns
+// at the deadline without waiting for it, so a check could outlive the test
+// and then log or fail after the test has completed.
+func requireNoErrorOnTestGoroutine(t *testing.T, d, interval time.Duration, check func() error) {
+	t.Helper()
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(interval) {
+		require.NoError(t, check())
+	}
 }
 
 func TestMirror_RetriesAdItFailedToMirror(t *testing.T) {
@@ -426,26 +431,32 @@ func TestMirror_RetriesAdItFailedToMirror(t *testing.T) {
 			te.startMirror(t, ctx, mirror.WithSyncInterval(time.Second))
 
 			// The mirror stops before ad1, and does not mirror ad2 past it.
-			stuck := func() bool {
+			stuck := func() error {
 				latest, err := te.mirror.LatestOriginalAdCid(ctx)
-				require.NoError(t, err)
-				return latest == stuckAt
+				if err != nil {
+					return err
+				}
+				if latest != stuckAt {
+					return fmt.Errorf("latest original %s, not %s", latest, stuckAt)
+				}
+				return nil
 			}
-			require.Eventually(t, stuck, testEventualTimeout, testCheckInterval)
-			require.Never(t, func() bool { return !stuck() }, 3*time.Second, testCheckInterval/2)
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.NoError(c, stuck())
+			}, testEventualTimeout, testCheckInterval)
+			requireNoErrorOnTestGoroutine(t, 3*time.Second, testCheckInterval/2, stuck)
 
 			// Once the source serves the entries again, the mirror tries ad1
 			// again at its next check, and goes on to ad2.
 			te.setSourceMultihashes([]byte("ad1"), ad1Mhs)
 			var head cid.Cid
-			require.Eventually(t, func() bool {
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				latest, err := te.mirror.LatestOriginalAdCid(ctx)
-				require.NoError(t, err)
-				if latest != ad2 {
-					return false
+				if !assert.NoError(c, err) || !assert.Equal(c, ad2, latest) {
+					return
 				}
 				head, err = te.mirrorSyncer.GetHead(ctx)
-				return err == nil
+				assert.NoError(c, err)
 			}, testEventualTimeout, testCheckInterval)
 			te.requireAdChainMirroredRecursively(t, ctx, ad2, head)
 		})
