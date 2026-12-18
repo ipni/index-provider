@@ -72,8 +72,22 @@ for the latest commit on `main`. There is no `latest` tag, so give a version. Th
 
 ```shell
 docker run --rm -v "$HOME/.index-provider:/root/.index-provider" ghcr.io/ipni/index-provider:<version> init
-docker run -v "$HOME/.index-provider:/root/.index-provider" ghcr.io/ipni/index-provider:<version>
+docker run -d --name index-provider -p 3103:3103 \
+  -v "$HOME/.index-provider:/root/.index-provider" ghcr.io/ipni/index-provider:<version>
 ```
+
+Running the daemon in a container needs a few settings:
+
+* **Ports:** with the configuration that `init` writes, indexers fetch advertisements over libp2p from port 3103.
+  If `Ingest.PublisherKind` is `http` or `libp2phttp`, also publish the plain HTTP publisher's port 3104.
+* **Announced address:** inside the container the provider only knows its container addresses, so set
+  `Ingest.HttpPublisher.AnnounceMultiaddr` to an address that indexers can reach, or use `--network host` instead
+  of publishing ports.
+* **Admin server:** it listens on the container's loopback (`127.0.0.1:3102`), so run the `provider` CLI inside
+  the container, for example `docker exec index-provider /usr/local/provider import car -i <path-to-car-file>`,
+  with the CAR file in a mounted directory.
+* **Delegated routing server:** when enabled, publish its port too, and give it a non-loopback listen address if
+  Kubo runs outside the container.
 
 ## Usage
 
