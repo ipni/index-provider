@@ -58,7 +58,8 @@ type DelegatedRouting struct {
 	UnsafeSignWithPublisherKey bool `json:",omitempty"`
 	// DsPageSize is a size of the database page that is going to be used on delegated routing server initialisation.
 	DsPageSize int
-	// Addrs is a list of multiaddresses of the IPFS node that the delegated routing server is expecting advertisements from
+	// Addrs is a list of multiaddresses of the IPFS node that the delegated routing server is expecting advertisements from.
+	// When empty, advertisements carry the addresses from the node's provide requests.
 	Addrs []string
 }
 

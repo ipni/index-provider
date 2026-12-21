@@ -489,6 +489,29 @@ func TestAdvertiseUsingAddrsFromParameters(t *testing.T) {
 	provideMany(t, c, ctx, []cid.Cid{testCid1, testCid2, testCid3})
 }
 
+// With a configured provider ID but no configured addresses, advertisements
+// carry the addresses from the provide requests.
+func TestAdvertiseUsingAddrsFromProvideRequest(t *testing.T) {
+	pID, priv, _ := random.Identity()
+	ctx := t.Context()
+	testCid1 := newCid("test1")
+	testCid2 := newCid("test2")
+	prov := newAddrInfo(t, pID)
+
+	mc := gomock.NewController(t)
+	mockEng := mock_provider.NewMockInterface(mc)
+	mockEng.EXPECT().RegisterMultihashLister(gomock.Any())
+	mockEng.EXPECT().NotifyPut(gomock.Any(), gomock.Eq(prov), gomock.Eq(generateContextID([]string{testCid1.String()}, testNonceGen())), gomock.Eq(defaultMetadata))
+
+	ip, err := drouting.New(ctx, mockEng, time.Hour, 1, 1000, pID.String(), nil, datastore.NewMapDatastore(), testNonceGen)
+	require.NoError(t, err)
+
+	c, s := createClientAndServer(t, ip, prov, priv)
+	defer s.Close()
+
+	provideMany(t, c, ctx, []cid.Cid{testCid1, testCid2})
+}
+
 func TestProvideRegistersCidInDatastore(t *testing.T) {
 	ttl := 24 * time.Hour
 	chunkSize := 2

@@ -572,8 +572,10 @@ func (listener *Listener) provider() peer.ID {
 	return listener.configuredProviderInfo.ID
 }
 
+// addrs returns the configured addresses of the provider, or, when none are
+// configured, the addresses from its last provide request.
 func (listener *Listener) addrs() []multiaddr.Multiaddr {
-	if listener.configuredProviderInfo == nil {
+	if listener.configuredProviderInfo == nil || len(listener.configuredProviderInfo.Addrs) == 0 {
 		return listener.lastSeenProviderInfo.Addrs
 	}
 	return listener.configuredProviderInfo.Addrs
