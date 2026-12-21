@@ -1,0 +1,22 @@
+# Keep .git and every tracked file: go build stamps the commit from .git
+# into the version, and a missing tracked file marks it -dirty.
+
+# Binaries: `make build` at the root, `go build` in cmd/provider, and
+# test binaries from `go test -c`.
+/provider
+/cmd/provider/provider
+**/*.exe
+**/*.test
+
+# Coverage and profiles.
+**/*.out
+**/*.cov
+**/*.coverprofile
+**/coverage.txt
+**/*.prof
+**/*.pprof
+
+# Editor and OS files.
+**/*~
+**/*.swp
+**/.DS_Store
