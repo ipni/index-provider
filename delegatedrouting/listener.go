@@ -515,10 +515,18 @@ func (listener *Listener) notifyRemoveAndPersist(ctx context.Context, chunk *cid
 		return e
 	}, retryWithBackoffInterval, retryWithBackoffMaxAttempts)
 
-	if err != nil {
+	switch {
+	case errors.Is(err, provider.ErrContextIDNotFound):
+		// The engine has no advertisement for the context ID, so there is
+		// nothing to remove. This happens when an earlier version left the
+		// chunk in the datastore without publishing its advertisement, or
+		// when the provider ID changed since it was published.
+		log.Warnw("No advertisement to remove for chunk. Dropping the chunk.", "contextID", ctxIdStr, "provider", listener.provider())
+	case err != nil:
 		return err
+	default:
+		listener.stats.incRemoveAdsSent()
 	}
-	listener.stats.incRemoveAdsSent()
 
 	// remove the chunk from the in-memory index
 	listener.chunker.removeChunk(chunk)
