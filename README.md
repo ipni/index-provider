@@ -32,14 +32,11 @@ Use of the [ipni-cli](https://github.com/ipni/ipni-cli#ipni-cli) provides additi
 * list advertisements published by a provider instance
 * verify ingestion of multihashes by an indexer node from CAR files, detached CARv2 indices or from an index provider's advertisement chain.
 
-## Current status :construction:
-
-This implementation is under active development.
-
 ## Background
 
-The protocol implemented by this repository is the index provider portion of a larger indexing protocol documented [here](https://www.notion.so/protocollabs/Indexer-Node-Design-4fb94471b6be4352b6849dc9b9527825)
-. The indexer node implementation can be found at [`storetheindex`](https://github.com/ipni/storetheindex) and [`go-libipni`](https://github.com/ipni/go-libipni).
+The protocol implemented by this repository is the index provider portion of the
+[InterPlanetary Network Indexer (IPNI)](https://github.com/ipni/specs/blob/main/IPNI.md) protocol. The indexer node
+implementation can be found at [`storetheindex`](https://github.com/ipni/storetheindex) and [`go-libipni`](https://github.com/ipni/go-libipni).
 
 For more details on the ingestion protocol itself
 see [IPNI Spec - Ingestion](https://github.com/ipni/specs/blob/main/IPNI.md#ingestion)
@@ -49,7 +46,7 @@ see [IPNI Spec - Ingestion](https://github.com/ipni/specs/blob/main/IPNI.md#inge
 
 Prerequisite:
 
-- [Go 1.21+](https://golang.org/doc/install)
+- [Go 1.26.6+](https://go.dev/doc/install)
 
 To use the provider as a Go library, execute:
 
@@ -62,9 +59,56 @@ To install the latest `provider` CLI, run:
 go install github.com/ipni/index-provider/cmd/provider@latest
 ```
 
+### Container image
+
+> [!NOTE]
+> Release images are published starting with the next release, after v0.17.0. Until then only
+> `main`, built from the latest commit on the `main` branch, is available.
+
+The `provider` CLI is also published as a container image to the GitHub Container Registry, as
+`ghcr.io/ipni/index-provider:<version>` for each release and `ghcr.io/ipni/index-provider:main`
+for the latest commit on `main`. There is no `latest` tag, so give a version. The image runs
+`provider daemon` by default, as a non-root user (uid 65532), and keeps its configuration in
+`/data/index-provider` (set as `PROVIDER_PATH`).
+
+To keep the configuration in a directory on the host, create the directory first and run the container as its
+owner, so that the files stay yours:
+
+```shell
+mkdir -p "$HOME/.index-provider"
+docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/.index-provider:/data/index-provider" \
+  ghcr.io/ipni/index-provider:<version> init
+docker run -d --name index-provider --user "$(id -u):$(id -g)" -p 3103:3103 \
+  -v "$HOME/.index-provider:/data/index-provider" ghcr.io/ipni/index-provider:<version>
+```
+
+If the directory does not exist, Docker creates it owned by root, and the container can't write to it. A named
+volume needs neither step: `-v index-provider:/data/index-provider`, without `--user`.
+
+> [!NOTE]
+> Images up to v0.17.0, published to `public.ecr.aws/storetheindex/index-provider`, ran as root and kept their
+> configuration in `/root/.index-provider`. To move to this image, mount that directory at `/data/index-provider`
+> and `chown -R 65532:65532` it, or, for a bind mount, run with `--user` set to its owner.
+
+Running the daemon in a container needs a few settings:
+
+* **Ports:** with the configuration that `init` writes, indexers fetch advertisements over libp2p from port 3103.
+  If `Ingest.PublisherKind` is `http` or `libp2phttp`, also publish the plain HTTP publisher's port 3104.
+* **Announced address:** inside the container the provider only knows its container addresses, so set
+  `Ingest.HttpPublisher.AnnounceMultiaddr` to an address that indexers can reach, or use `--network host` instead
+  of publishing ports.
+* **Retrieval addresses:** with `ProviderServer.RetrievalMultiaddrs` empty, advertisements carry the provider's
+  listen addresses, which in a container are its private addresses (such as `172.17.x.x`). Retrieval clients can't
+  reach them, and nothing fails visibly, so set `ProviderServer.RetrievalMultiaddrs` to addresses they can reach.
+* **Admin server:** it listens on the container's loopback (`127.0.0.1:3102`), so run the `provider` CLI inside
+  the container, for example `docker exec index-provider /usr/local/provider import car -i <path-to-car-file>`,
+  with the CAR file in a mounted directory.
+* **Delegated routing server:** when enabled, publish its port too, and give it a non-loopback listen address if
+  Kubo runs outside the container.
+
 ## Usage
 
-### Running an standalone provider daemon
+### Running a standalone provider daemon
 
 To run a provider service first initialize it by executing:
 
@@ -113,12 +157,18 @@ Delegated Routing server is off by default. To enable it, add the following conf
 
 #### Configuring Kubo to advertise content onto IPNI (Experimental)
 
-**Disclaimer: PUT /routing/v1 is currently not officially supported in Kubo. Please use it at your own risk. See [IPIP-378](https://github.com/ipfs/specs/pull/378) for the latest updates.**
+> [!WARNING]
+> Providing over HTTP delegated routing (`PUT /routing/v1/providers`) was never standardized, and Kubo does not
+> officially support it. Kubo's [delegated routing documentation](https://github.com/ipfs/kubo/blob/master/docs/delegated-routing.md)
+> calls it a historical experiment whose workarounds may stop working in any Kubo version, and advises against
+> relying on it in production. See [#475](https://github.com/ipni/index-provider/issues/475) for the current state.
 
 Kubo supports HTTP delegated routing as of [v0.18.0](https://github.com/ipfs/kubo/releases/tag/v0.18.0). The following section contains configuration examples and a few tips to enable Kubo to advertise its CIDs to IPNI systems like `cid.contact` using `index-provider`. Delegated Routing is still in the Experimental stage and configuration might change from version to version. 
 This section serves as an inspiration for configuring your node to use IPNI, but for comprehensive information, refer to the [Kubo documentation](https://docs.ipfs.tech/install/command-line/). Here are some important points to consider:
 
-* `PUT /routing/v1` is currently not officially supported in Kubo. HTTP Delegated Routing supports only reads at the moment, not writes. Please use it at your own risk;
+* `PUT /routing/v1/providers` was never standardized and is not officially supported in Kubo. Please use it at your own risk;
+* Since v0.39, Kubo provides with the sweep provider by default. It is built for the DHT and may silently skip HTTP routers.
+  Disable it with `Provide.DHT.SweepEnabled=false` so that Kubo uses the legacy provider (see the configuration below);
 * The `index-provider` delegated routing server should be running continuously as a "sidecar" to the Kubo node. While `index-provider` can be restarted safely, if it goes down, no new CIDs will flow from Kubo to IPNI.
 * The latest version of Kubo with HTTP delegated routing support should be used since `index-provider` no longer supports Reframe.
 * Kubo advertises its data in snapshots, which means that all CIDs managed by Kubo are reprovided to the configured routers every 12/24 hours (configurable). This mechanism is similar to how the Distributed Hash Table (DHT) works. During the reproviding process, there may be significant communication between the involved processes. In between reprovides, Kubo also sends new individual CIDs to the configured routers.
@@ -241,12 +291,21 @@ Configure Kubo to publish into both DHT and IPNI:
   },
 ```
 
-With the above configuration, Kubo will advertise its CIDs to both DHT and IPNI and will use both DHT and IPNI for `find-providers` lookups. Additionally, enable the following flag in the Kubo config to enable batch re-provides (especially for larger nodes):
- ```json
-"Experimental": { 
-  "AcceleratedDHTClient": true,
+Disable the sweep provider, so that Kubo sends its CIDs to the `IndexProvider` router (see
+[`Provide.DHT.SweepEnabled`](https://github.com/ipfs/kubo/blob/master/docs/config.md#providedhtsweepenabled)):
+```json
+"Provide": {
+  "DHT": {
+    "SweepEnabled": false
+  }
 },
 ```
+
+With the above configuration, Kubo will advertise its CIDs to both DHT and IPNI and will use both DHT and IPNI for `find-providers` lookups. The legacy provider reprovides one CID at a time; for larger nodes consider
+the accelerated DHT client, which batches reprovides but uses many more resources. With `"Type": "custom"` routing,
+[`Routing.AcceleratedDHTClient`](https://github.com/ipfs/kubo/blob/master/docs/config.md#routingaccelerateddhtclient)
+is not supported; enable it on the `WanDHT` router instead, by setting its `Parameters.AcceleratedDHTClient` to `true`
+in the configuration above.
 
 After adding a new file to your Kubo node, you should see `index-provider` logs starting to appear immediately. If that doesn't happen, it's likely that Kubo has been configured incorrectly.
 
@@ -254,7 +313,7 @@ After adding a new file to your Kubo node, you should see `index-provider` logs 
 IPNI would reach out to `index-provider` to download advertisement chains and index the content. It's important to keep in mind:
 * There might be a delay before IPNI picks up an announcement from the libp2p pub/sub depending on the network, number of hops and etc;
 * There might be a delay before IPNI reaches out to `index-provider` depending on the overall business of the system;
-* If no comminication has been received from IPNI within a reasonable amount of time then most likely `index-provider` is not reachable from the Internet. You can verify whether
+* If no communication has been received from IPNI within a reasonable amount of time then most likely `index-provider` is not reachable from the Internet. You can verify whether
 it's reachable by using `index-provider` CLI. For example `provider ls ad --provider-addr-info=/ip4/76.21.23.45/tcp/24001/p2p/12D3KooWPNbEgjdBNeaCGpsgCrPRETe4uBZf1ShFXSdN18ys` (replace with the correct 
 multiaddress and peer id of your `index-provider`). Remember to run this command not from the same computer where `index-provider` is. 
 
@@ -312,9 +371,9 @@ advertise content, see:
 
 * [`engine/example_test.go`](engine/example_test.go)
 
-#### Configuration for Sublishing Advertisements
+#### Configuration for Publishing Advertisements
 
-See the [Publisher Configuratgion document](doc/publisher-config.md)
+See the [Publisher Configuration document](doc/publisher-config.md)
 
 #### Publishing advertisements with extended providers
 
@@ -420,11 +479,11 @@ advertisements published.
 This category stores chunked entries generated by publishing an advertisement with a never seen
 before context ID. The chunks are stored in an LRU cache, the maximum size of which is configured by
 the following configuration parameters
-in [`Ingest`](https://pkg.go.dev/github.com/ipni/index-provider@v0.2.6/config#Ingest)
+in [`Ingest`](cmd/provider/internal/config/ingest.go)
 config:
 
-- `LinkChunkSize` - The maximum number of multihashes in a chunk (defaults to `16,384`)
-- `LinkCacheSize` - The maximum number of entries links to chace (defaults to `1024`)
+- `LinkedChunkSize` - The maximum number of multihashes in a chunk (defaults to `16,384`)
+- `LinkCacheSize` - The maximum number of entries links to cache (defaults to `1024`)
 
 The exact storage usage depends on the size of multihashes. For example, using the default config to
 advertise 128-bit long multihashes will result in chunk sizes of 0.25MiB with maximum cache growth
@@ -444,7 +503,7 @@ advertisement. The cache expansion is logged in `INFO` level at `provider/engine
 * [`go-libipni` reference](https://pkg.go.dev/github.com/ipni/go-libipni)
 * [`storetheindex`](https://github.com/ipni/storetheindex): indexer node implementation
 * [`storetheindex` documentation](https://github.com/ipni/storetheindex/blob/main/doc/)
-* [`go-indexer-core`](https://github.com/filecoin-project/go-indexer-core): Core index key-value store
+* [`go-indexer-core`](https://github.com/ipni/go-indexer-core): Core index key-value store
 
 ## License
 
