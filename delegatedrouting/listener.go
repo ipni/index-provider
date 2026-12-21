@@ -540,7 +540,6 @@ func (listener *Listener) notifyPutAndPersist(ctx context.Context, chunk *cidsCh
 		return err
 	}
 
-	// delete the chunk from the datastore
 	err = RetryWithBackoff(func() error {
 		_, e := listener.engine.NotifyPut(ctx, &peer.AddrInfo{ID: listener.provider(), Addrs: listener.addrs()}, chunk.ContextID, bitswapMetadata)
 		if e == provider.ErrAlreadyAdvertised {
@@ -550,8 +549,13 @@ func (listener *Listener) notifyPutAndPersist(ctx context.Context, chunk *cidsCh
 	}, retryWithBackoffInterval, retryWithBackoffMaxAttempts)
 
 	if err != nil {
-		// if there was an error - reverting index update
+		// Revert the index and datastore updates. A chunk left in the
+		// datastore would be loaded on restart as if it had been advertised,
+		// and its CIDs would not be advertised again.
 		listener.chunker.removeChunk(chunk)
+		if dsErr := listener.dsWrapper.deleteChunk(ctx, chunk); dsErr != nil {
+			log.Errorw("Error deleting the chunk of a failed advertisement from the datastore.", "contextID", ctxIdStr, "err", dsErr)
+		}
 		return err
 	}
 

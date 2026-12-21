@@ -512,6 +512,45 @@ func TestAdvertiseUsingAddrsFromProvideRequest(t *testing.T) {
 	provideMany(t, c, ctx, []cid.Cid{testCid1, testCid2})
 }
 
+// When the advertisement of a chunk is not published, the chunk is deleted
+// from the datastore, so that a restart does not load it as advertised.
+func TestChunkNotPersistedWhenNotifyPutFails(t *testing.T) {
+	pID, priv, _ := random.Identity()
+	ctx := t.Context()
+	testCid1 := newCid("test1")
+	testCid2 := newCid("test2")
+	testCid3 := newCid("test3")
+	prov := newAddrInfo(t, pID)
+
+	mc := gomock.NewController(t)
+	mockEng := mock_provider.NewMockInterface(mc)
+	mockEng.EXPECT().RegisterMultihashLister(gomock.Any())
+	// The error stands for any NotifyPut failure; a permanent one is not retried
+	mockEng.EXPECT().NotifyPut(gomock.Any(), gomock.Eq(prov), gomock.Eq(generateContextID([]string{testCid1.String(), testCid2.String()}, testNonceGen())), gomock.Eq(defaultMetadata)).
+		Return(cid.Undef, provider.ErrNoProviderKey)
+
+	ds := datastore.NewMapDatastore()
+	listener, err := drouting.New(ctx, mockEng, time.Hour, 2, 1000, "", nil, ds, testNonceGen)
+	require.NoError(t, err)
+
+	c, s := createClientAndServer(t, listener, prov, priv)
+	defer s.Close()
+
+	// Two CIDs fill a chunk, and the third makes the listener publish it
+	provideMany(t, c, ctx, []cid.Cid{testCid1, testCid2, testCid3})
+	listener.Shutdown()
+
+	mockEng.EXPECT().RegisterMultihashLister(gomock.Any())
+	restarted, err := drouting.New(ctx, mockEng, time.Hour, 2, 1000, "", nil, ds, testNonceGen)
+	require.NoError(t, err)
+	defer restarted.Shutdown()
+
+	// A CID with a chunk counts as advertised and is not advertised again
+	require.False(t, drouting.CidExist(ctx, restarted, testCid1, true))
+	require.False(t, drouting.CidExist(ctx, restarted, testCid2, true))
+	require.True(t, drouting.ChunkNotExist(ctx, restarted, []cid.Cid{testCid1, testCid2}, testNonceGen))
+}
+
 func TestProvideRegistersCidInDatastore(t *testing.T) {
 	ttl := 24 * time.Hour
 	chunkSize := 2
