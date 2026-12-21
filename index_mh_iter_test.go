@@ -3,6 +3,8 @@ package provider
 import (
 	"errors"
 	"io"
+
+	carindex "github.com/ipld/go-car/v2/index"
 	"testing"
 
 	"github.com/ipld/go-car/v2"
@@ -90,4 +92,55 @@ type testIterableIndex struct {
 
 func (t *testIterableIndex) ForEach(f func(multihash.Multihash, uint64) error) error {
 	return t.doForEach(f)
+}
+
+type sliceIterableIndex struct {
+	carindex.IterableIndex
+	entries []struct {
+		mh     multihash.Multihash
+		offset uint64
+	}
+}
+
+func (s *sliceIterableIndex) ForEach(fn func(multihash.Multihash, uint64) error) error {
+	for _, e := range s.entries {
+		if err := fn(e.mh, e.offset); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestCarMultihashIteratorDuplicateOffsetDetection(t *testing.T) {
+	mh1, err := multihash.Sum([]byte("one"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+	mh2, err := multihash.Sum([]byte("two"), multihash.SHA2_256, -1)
+	require.NoError(t, err)
+
+	dupIdx := &sliceIterableIndex{
+		entries: []struct {
+			mh     multihash.Multihash
+			offset uint64
+		}{
+			{mh: mh1, offset: 42},
+			{mh: mh2, offset: 42},
+		},
+	}
+	_, err = CarMultihashIterator(dupIdx)
+	require.Error(t, err)
+
+	zeroIdx := &sliceIterableIndex{
+		entries: []struct {
+			mh     multihash.Multihash
+			offset uint64
+		}{
+			{mh: mh1, offset: 0},
+			{mh: mh2, offset: 10},
+		},
+	}
+	it, err := CarMultihashIterator(zeroIdx)
+	require.NoError(t, err)
+	got, err := it.Next()
+	require.NoError(t, err)
+	require.Equal(t, mh1, got)
 }
