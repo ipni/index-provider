@@ -489,6 +489,108 @@ func TestAdvertiseUsingAddrsFromParameters(t *testing.T) {
 	provideMany(t, c, ctx, []cid.Cid{testCid1, testCid2, testCid3})
 }
 
+// With a configured provider ID but no configured addresses, advertisements
+// carry the addresses from the provide requests.
+func TestAdvertiseUsingAddrsFromProvideRequest(t *testing.T) {
+	pID, priv, _ := random.Identity()
+	ctx := t.Context()
+	testCid1 := newCid("test1")
+	testCid2 := newCid("test2")
+	prov := newAddrInfo(t, pID)
+
+	mc := gomock.NewController(t)
+	mockEng := mock_provider.NewMockInterface(mc)
+	mockEng.EXPECT().RegisterMultihashLister(gomock.Any())
+	mockEng.EXPECT().NotifyPut(gomock.Any(), gomock.Eq(prov), gomock.Eq(generateContextID([]string{testCid1.String()}, testNonceGen())), gomock.Eq(defaultMetadata))
+
+	ip, err := drouting.New(ctx, mockEng, time.Hour, 1, 1000, pID.String(), nil, datastore.NewMapDatastore(), testNonceGen)
+	require.NoError(t, err)
+
+	c, s := createClientAndServer(t, ip, prov, priv)
+	defer s.Close()
+
+	provideMany(t, c, ctx, []cid.Cid{testCid1, testCid2})
+}
+
+// When the advertisement of a chunk is not published, the chunk is deleted
+// from the datastore, so that a restart does not load it as advertised.
+func TestChunkNotPersistedWhenNotifyPutFails(t *testing.T) {
+	pID, priv, _ := random.Identity()
+	ctx := t.Context()
+	testCid1 := newCid("test1")
+	testCid2 := newCid("test2")
+	testCid3 := newCid("test3")
+	prov := newAddrInfo(t, pID)
+
+	mc := gomock.NewController(t)
+	mockEng := mock_provider.NewMockInterface(mc)
+	mockEng.EXPECT().RegisterMultihashLister(gomock.Any())
+	// The error stands for any NotifyPut failure; a permanent one is not retried
+	mockEng.EXPECT().NotifyPut(gomock.Any(), gomock.Eq(prov), gomock.Eq(generateContextID([]string{testCid1.String(), testCid2.String()}, testNonceGen())), gomock.Eq(defaultMetadata)).
+		Return(cid.Undef, provider.ErrNoProviderKey)
+
+	ds := datastore.NewMapDatastore()
+	listener, err := drouting.New(ctx, mockEng, time.Hour, 2, 1000, "", nil, ds, testNonceGen)
+	require.NoError(t, err)
+
+	c, s := createClientAndServer(t, listener, prov, priv)
+	defer s.Close()
+
+	// Two CIDs fill a chunk, and the third makes the listener publish it
+	provideMany(t, c, ctx, []cid.Cid{testCid1, testCid2, testCid3})
+	listener.Shutdown()
+
+	mockEng.EXPECT().RegisterMultihashLister(gomock.Any())
+	restarted, err := drouting.New(ctx, mockEng, time.Hour, 2, 1000, "", nil, ds, testNonceGen)
+	require.NoError(t, err)
+	defer restarted.Shutdown()
+
+	// A CID with a chunk counts as advertised and is not advertised again
+	require.False(t, drouting.CidExist(ctx, restarted, testCid1, true))
+	require.False(t, drouting.CidExist(ctx, restarted, testCid2, true))
+	require.True(t, drouting.ChunkNotExist(ctx, restarted, []cid.Cid{testCid1, testCid2}, testNonceGen))
+}
+
+// A chunk whose context ID the engine does not know is dropped without
+// retrying the removal, and its CIDs that have not expired are advertised in a
+// replacement chunk.
+func TestRemoveChunkUnknownToEngine(t *testing.T) {
+	ttl := 3 * time.Second
+	pID, priv, _ := random.Identity()
+	ctx := t.Context()
+	testCid1 := newCid("test1")
+	testCid2 := newCid("test2")
+	testCid3 := newCid("test3")
+	prov := newAddrInfo(t, pID)
+
+	mc := gomock.NewController(t)
+	mockEng := mock_provider.NewMockInterface(mc)
+	mockEng.EXPECT().RegisterMultihashLister(gomock.Any())
+	mockEng.EXPECT().NotifyPut(gomock.Any(), gomock.Eq(prov), gomock.Eq(generateContextID([]string{testCid1.String(), testCid2.String()}, testNonceGen())), gomock.Eq(defaultMetadata))
+	mockEng.EXPECT().NotifyRemove(gomock.Any(), gomock.Eq(pID), gomock.Eq(generateContextID([]string{testCid1.String(), testCid2.String()}, testNonceGen()))).
+		Return(cid.Undef, provider.ErrContextIDNotFound)
+	mockEng.EXPECT().NotifyPut(gomock.Any(), gomock.Eq(prov), gomock.Eq(generateContextID([]string{testCid2.String()}, testNonceGen())), gomock.Eq(defaultMetadata))
+
+	listener, err := drouting.New(ctx, mockEng, ttl, 2, 1000, "", nil, datastore.NewMapDatastore(), testNonceGen)
+	require.NoError(t, err)
+
+	c, s := createClientAndServer(t, listener, prov, priv)
+	defer s.Close()
+
+	provide(t, c, ctx, testCid1)
+	time.Sleep(2 * time.Second)
+	provide(t, c, ctx, testCid2)
+	time.Sleep(2 * time.Second)
+	// Retrying the removal would take 5s and 10s more
+	start := time.Now()
+	provide(t, c, ctx, testCid3)
+	require.Less(t, time.Since(start), 5*time.Second)
+
+	require.True(t, drouting.CidNotExist(ctx, listener, testCid1))
+	require.True(t, drouting.ChunkNotExist(ctx, listener, []cid.Cid{testCid1, testCid2}, testNonceGen))
+	require.True(t, drouting.ChunkExists(ctx, listener, []cid.Cid{testCid2}, testNonceGen))
+}
+
 func TestProvideRegistersCidInDatastore(t *testing.T) {
 	ttl := 24 * time.Hour
 	chunkSize := 2

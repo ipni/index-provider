@@ -6,8 +6,9 @@ var (
 	// ErrNoMultihashLister signals that no provider.MultihashLister is registered for lookup.
 	ErrNoMultihashLister = errors.New("no multihash lister is registered")
 
-	// ErrContextIDNotFound signals that no item is associated to the given context ID.
-	ErrContextIDNotFound = errors.New("context ID not found")
+	// ErrContextIDNotFound signals that no item is associated to the given
+	// context ID. It is permanent: it matches ErrPermanent.
+	ErrContextIDNotFound error = permanentError("context ID not found")
 
 	// ErrAlreadyAdvertised signals that an advertisement for identical content was already
 	// published.

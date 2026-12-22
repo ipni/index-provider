@@ -183,7 +183,7 @@ To configure `index-provider` to expose the delegated routing server, use the fo
   "ListenMultiaddr": "/ip4/0.0.0.0/tcp/50617",
   "ProviderKey": "PRIVATE KEY OF YOUR IPFS NODE", // The Identity.PrivKey value from the Kubo configuration.
   "ProviderID": "PEER ID OF YOUR IPFS NODE", // Optional: the peer ID of ProviderKey.
-  "Addrs": [] // The multiaddresses advertised to IPNI when ProviderID is set. Without ProviderID, the addresses in the node's provide requests are advertised.
+  "Addrs": [] // Optional: the multiaddresses advertised to IPNI when ProviderID is set. When empty, or without ProviderID, the addresses in the node's provide requests are advertised.
 }
 ```
 

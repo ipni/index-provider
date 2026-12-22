@@ -515,10 +515,18 @@ func (listener *Listener) notifyRemoveAndPersist(ctx context.Context, chunk *cid
 		return e
 	}, retryWithBackoffInterval, retryWithBackoffMaxAttempts)
 
-	if err != nil {
+	switch {
+	case errors.Is(err, provider.ErrContextIDNotFound):
+		// The engine has no advertisement for the context ID, so there is
+		// nothing to remove. This happens when an earlier version left the
+		// chunk in the datastore without publishing its advertisement, or
+		// when the provider ID changed since it was published.
+		log.Warnw("No advertisement to remove for chunk. Dropping the chunk.", "contextID", ctxIdStr, "provider", listener.provider())
+	case err != nil:
 		return err
+	default:
+		listener.stats.incRemoveAdsSent()
 	}
-	listener.stats.incRemoveAdsSent()
 
 	// remove the chunk from the in-memory index
 	listener.chunker.removeChunk(chunk)
@@ -540,7 +548,6 @@ func (listener *Listener) notifyPutAndPersist(ctx context.Context, chunk *cidsCh
 		return err
 	}
 
-	// delete the chunk from the datastore
 	err = RetryWithBackoff(func() error {
 		_, e := listener.engine.NotifyPut(ctx, &peer.AddrInfo{ID: listener.provider(), Addrs: listener.addrs()}, chunk.ContextID, bitswapMetadata)
 		if e == provider.ErrAlreadyAdvertised {
@@ -550,8 +557,13 @@ func (listener *Listener) notifyPutAndPersist(ctx context.Context, chunk *cidsCh
 	}, retryWithBackoffInterval, retryWithBackoffMaxAttempts)
 
 	if err != nil {
-		// if there was an error - reverting index update
+		// Revert the index and datastore updates. A chunk left in the
+		// datastore would be loaded on restart as if it had been advertised,
+		// and its CIDs would not be advertised again.
 		listener.chunker.removeChunk(chunk)
+		if dsErr := listener.dsWrapper.deleteChunk(ctx, chunk); dsErr != nil {
+			log.Errorw("Error deleting the chunk of a failed advertisement from the datastore.", "contextID", ctxIdStr, "err", dsErr)
+		}
 		return err
 	}
 
@@ -572,8 +584,10 @@ func (listener *Listener) provider() peer.ID {
 	return listener.configuredProviderInfo.ID
 }
 
+// addrs returns the configured addresses of the provider, or, when none are
+// configured, the addresses from its last provide request.
 func (listener *Listener) addrs() []multiaddr.Multiaddr {
-	if listener.configuredProviderInfo == nil {
+	if listener.configuredProviderInfo == nil || len(listener.configuredProviderInfo.Addrs) == 0 {
 		return listener.lastSeenProviderInfo.Addrs
 	}
 	return listener.configuredProviderInfo.Addrs
