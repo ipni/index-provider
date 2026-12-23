@@ -49,9 +49,10 @@ func CarMultihashIterator(idx carindex.IterableIndex) (MultihashIterator, error)
 	var lastOffset uint64
 	mhs := make([]multihash.Multihash, len(steps))
 	for i := range steps {
-		if steps[i].offset == lastOffset {
+		if i > 0 && steps[i].offset == lastOffset {
 			return nil, fmt.Errorf("car multihash iterator has duplicate offset %d", steps[i].offset)
 		}
+		lastOffset = steps[i].offset
 		mhs[i] = steps[i].mh
 	}
 	return &sliceMhIterator{mhs: mhs}, nil
